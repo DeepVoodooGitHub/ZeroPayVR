@@ -11,6 +11,8 @@
 #include "VRRootComponent.h"
 #include "TextureResource.h"
 #include "Engine/Texture.h"
+#include "Engine/Texture2D.h"
+#include "SceneView.h"
 #include "Engine/GameInstance.h"
 #include "SceneManagement.h"
 #include "Materials/Material.h"
@@ -27,6 +29,8 @@
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "ImageUtils.h"
+#include "ImageCoreUtils.h"
 //#include "Widgets/SWindow.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Kismet/KismetSystemLibrary.h"
@@ -415,6 +419,8 @@ UVRStereoWidgetComponent::~UVRStereoWidgetComponent()
 
 void UVRStereoWidgetComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	Super::EndPlay(EndPlayReason);
+
 	if (EndPlayReason == EEndPlayReason::EndPlayInEditor || EndPlayReason == EEndPlayReason::Quit)
 	{
 		//FStereoLayerAdditionalFlagsManager::Destroy();
@@ -429,6 +435,12 @@ void UVRStereoWidgetComponent::BeginDestroy()
 	{
 		StereoLayers->DestroyLayer(LayerId);
 		LayerId = IStereoLayers::FLayerDesc::INVALID_LAYER_ID;
+	}
+
+	if (IsValid(TextureRef))
+	{
+		TextureRef->RemoveFromRoot();
+		TextureRef = nullptr;
 	}
 
 	Super::BeginDestroy();
@@ -539,7 +551,7 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 
 	FTransform Transform = LastTransform;
 	// Never true until epic fixes back end code
-	if (false)//StereoLayerType == SLT_WorldLocked)
+	if ((false))//StereoLayerType == SLT_WorldLocked)
 	{
 		Transform = GetComponentTransform();
 	}
@@ -601,7 +613,14 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 
 									if (AVRCharacter* VRChar = Cast<AVRCharacter>(mpawn))
 									{
-										HMDLoc += UVRExpansionFunctionLibrary::GetHMDPureYaw_I(HMDRot.Rotator()).RotateVector(FVector(VRChar->VRRootReference->VRCapsuleOffset.X, VRChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+										if (VRChar->VRMovementReference && VRChar->VRMovementReference->GetReplicatedMovementMode() == EVRConjoinedMovementModes::C_VRMOVE_Seated)
+										{
+
+										}
+										else
+										{
+											HMDLoc += UVRExpansionFunctionLibrary::GetHMDPureYaw_I(HMDRot.Rotator()).RotateVector(FVector(VRChar->VRRootReference->VRCapsuleOffset.X, VRChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+										}
 									}
 
 									DeltaTrans = FTransform(FQuat::Identity, HMDLoc, FVector(1.0f));
@@ -671,7 +690,7 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 	}
 
 	bool bCurrVisible = bIsVisible;
-	if (!RenderTarget || !RenderTarget->GetResource())
+	if ((!RenderTarget || !RenderTarget->GetResource()))
 	{
 		bCurrVisible = false;
 	}
@@ -709,10 +728,23 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 			}*/
 		}
 
+		// Implement the correct facing stereo layers cvar option
+		/*static const auto CVarXRUseLegacyFacing = IConsoleManager::Get().FindConsoleVariable(TEXT("XR.StereoLayers.UseLegacyFacing"));
+		if (!CVarXRUseLegacyFacing->GetBool())
+		{
+			// The default Open Xr Stereo layer object faces the camera at no rotation where as the unreal object faces away from it at zero rotation
+			LayerDsec.Transform.SetRotation(Transform.GetRotation() * FQuat(0., 0., 1., 0.));
+		}*/
+
+
 		if (RenderTarget)
 		{
-			LayerDsec.Texture = RenderTarget->GetResource()->TextureRHI;
+			// TODO 5.7 need to figure out how to replace this in some way that isn't so fing slow
+			//PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			//LayerDsec.Texture = RenderTarget->GetResource()->TextureRHI;
+			LayerDsec.TextureObj = RenderTarget;
 			LayerDsec.Flags |= (RenderTarget->GetMaterialType() == MCT_TextureExternal) ? IStereoLayers::LAYER_FLAG_TEX_EXTERNAL : 0;
+			//PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		}
 		// Forget the left texture implementation
 		//if (LeftTexture)
@@ -773,17 +805,25 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 			if (Cylinder)
 			{
 				const float ArcAngleRadians = FMath::DegreesToRadians(CylinderArcAngle);
-				const float Radius = GetDrawSize().X / ArcAngleRadians;
+				const FVector2D CylinderScale = FVector2D(GetComponentTransform().GetScale3D());
+				
+				const float Radius = (LayerDsec.QuadSize.X * CylinderScale.X) / ArcAngleRadians;
+				const float Apothem = Radius * FMath::Cos(0.5f * ArcAngleRadians);
 
-				Cylinder->Height = GetDrawSize().Y;//CylinderHeight_DEPRECATED;
-				Cylinder->OverlayArc = CylinderArcAngle;// CylinderOverlayArc_DEPRECATED;
-				Cylinder->Radius = Radius;// CylinderRadius_DEPRECATED;
+				Cylinder->Radius = Radius;
+				Cylinder->OverlayArc = Radius * ArcAngleRadians;
+				Cylinder->Height = LayerDsec.QuadSize.Y * CylinderScale.Y;
+
+				FTransform CylinderTransform = LayerDsec.Transform;
+				FVector ApothemOffset = CylinderTransform.GetRotation().GetForwardVector() * Apothem;
+				CylinderTransform.SetTranslation(CylinderTransform.GetTranslation() - ApothemOffset);
+				LayerDsec.Transform = CylinderTransform;
 			}
 			break;
 
 			//LayerDsec.ShapeType = IStereoLayers::CylinderLayer;
 
-		}break;
+		}
 		case EWidgetGeometryMode::Plane:
 		default:
 		{
@@ -803,6 +843,10 @@ void UVRStereoWidgetComponent::TickComponent(float DeltaTime, enum ELevelTick Ti
 
 		if(Shape)
 			Shape->ApplyShape(LayerDsec);
+
+#if WITH_EDITOR
+		LayerDsec.Name = GetOuter()->GetName() + TEXT('_') + GetName();
+#endif
 
 		if (LayerId)
 		{
@@ -852,6 +896,7 @@ public:
 	FStereoWidget3DSceneProxy(UVRStereoWidgetComponent* InComponent, ISlate3DRenderer& InRenderer)
 		: FPrimitiveSceneProxy(InComponent)
 		, Pivot(InComponent->GetPivot())
+		, QuadSize(InComponent->GetCurrentDrawSize().IntPoint())
 		, Renderer(InRenderer)
 		, RenderTarget(InComponent->GetRenderTarget())
 		, MaterialInstance(InComponent->GetMaterialInstance())
@@ -865,7 +910,7 @@ public:
 
 		if (MaterialInstance)
 		{
-			MaterialRelevance = MaterialInstance->GetRelevance(GetScene().GetFeatureLevel());
+			MaterialRelevance = MaterialInstance->GetRelevance(GetScene().GetShaderPlatform());
 		}
 	}
 
@@ -916,10 +961,12 @@ public:
 			{
 				if (GeometryMode == EWidgetGeometryMode::Plane)
 				{
-					float U = -RenderTarget->SizeX * static_cast<float>(Pivot.X);
-					float V = -RenderTarget->SizeY * static_cast<float>(Pivot.Y);
-					float UL = RenderTarget->SizeX * (1.0f - static_cast<float>(Pivot.X));
-					float VL = RenderTarget->SizeY * (1.0f - static_cast<float>(Pivot.Y));
+					// Vertex positions are in world cm; the render target may be a higher-density
+					// version of QuadSize when RenderTargetPixelsPerCentimeter != 1.0. UVs stay normalized.
+					float U = -QuadSize.X * static_cast<float>(Pivot.X);
+					float V = -QuadSize.Y * static_cast<float>(Pivot.Y);
+					float UL = QuadSize.X * (1.0f - static_cast<float>(Pivot.X));
+					float VL = QuadSize.Y * (1.0f - static_cast<float>(Pivot.Y));
 
 					int32 VertexIndices[4];
 
@@ -952,13 +999,15 @@ public:
 					const int32 NumSegments = FMath::Lerp(4, 32, ArcAngle / PI);
 
 
-					const double Radius = RenderTarget->SizeX / ArcAngle;
+					// Cylinder dimensions are in world cm; render-target pixel dimensions are
+					// decoupled from these when RenderTargetPixelsPerCentimeter != 1.0.
+					const double Radius = QuadSize.X / ArcAngle;
 					const double Apothem = Radius * FMath::Cos(0.5 * ArcAngle);
 					const double ChordLength = 2.0f * Radius * FMath::Sin(0.5 * ArcAngle);
 
 					const double PivotOffsetX = ChordLength * (0.5 - Pivot.X);
-					const double V = -RenderTarget->SizeY * Pivot.Y;
-					const double VL = RenderTarget->SizeY * (1.0 - Pivot.Y);
+					const double V = -QuadSize.Y * Pivot.Y;
+					const double VL = QuadSize.Y * (1.0 - Pivot.Y);
 
 					int32 VertexIndices[4];
 
@@ -1057,7 +1106,7 @@ public:
 				{
 					// Catch this here or otherwise GeomTransform below will assert
 					// This spams so commented out
-					//UE_LOG(LogStaticMesh, Log, TEXT("Zero scaling not supported (%s)"), *StaticMesh->GetPathName());
+					//UE_LOGF(LogStaticMesh, Log, TEXT("Zero scaling not supported (%s)"), *StaticMesh->GetPathName());
 				}
 				else
 				{
@@ -1132,6 +1181,8 @@ public:
 private:
 	FVector Origin;
 	FVector2D Pivot;
+	// World size (cm) of the quad, decoupled from the render target pixel size when RenderTargetPixelsPerCentimeter != 1.0 (5.9)
+	FIntPoint QuadSize;
 	ISlate3DRenderer& Renderer;
 	UTextureRenderTarget2D* RenderTarget;
 	UMaterialInstanceDynamic* MaterialInstance;
@@ -1227,38 +1278,6 @@ FPrimitiveSceneProxy* UVRStereoWidgetComponent::CreateSceneProxy()
 #endif
 }
 
-class FVRStereoWidgetComponentInstanceData : public FActorComponentInstanceData
-{
-public:
-	FVRStereoWidgetComponentInstanceData(const UVRStereoWidgetComponent* SourceComponent)
-		: FActorComponentInstanceData(SourceComponent)
-		, RenderTarget(SourceComponent->GetRenderTarget())
-	{}
-
-	virtual void ApplyToComponent(UActorComponent* Component, const ECacheApplyPhase CacheApplyPhase) override
-	{
-		FActorComponentInstanceData::ApplyToComponent(Component, CacheApplyPhase);
-		CastChecked<UVRStereoWidgetComponent>(Component)->ApplyVRComponentInstanceData(this);
-	}
-
-	/*virtual void AddReferencedObjects(FReferenceCollector& Collector) override
-	{
-		FActorComponentInstanceData::AddReferencedObjects(Collector);
-
-		UClass* WidgetUClass = *WidgetClass;
-		Collector.AddReferencedObject(WidgetUClass);
-		Collector.AddReferencedObject(RenderTarget);
-	}*/
-
-public:
-	UTextureRenderTarget2D* RenderTarget;
-};
-
-TStructOnScope<FActorComponentInstanceData> UVRStereoWidgetComponent::GetComponentInstanceData() const
-{
-	return MakeStructOnScope<FActorComponentInstanceData, FVRStereoWidgetComponentInstanceData>(this);
-}
-
 void UVRStereoWidgetComponent::ApplyVRComponentInstanceData(FVRStereoWidgetComponentInstanceData* WidgetInstanceData)
 {
 	check(WidgetInstanceData);
@@ -1283,4 +1302,9 @@ void UVRStereoWidgetComponent::ApplyVRComponentInstanceData(FVRStereoWidgetCompo
 	}
 
 	MarkRenderStateDirty();
+}
+
+TStructOnScope<FActorComponentInstanceData> UVRStereoWidgetComponent::GetComponentInstanceData() const
+{
+	return MakeStructOnScope<FActorComponentInstanceData, FVRStereoWidgetComponentInstanceData>(this);
 }

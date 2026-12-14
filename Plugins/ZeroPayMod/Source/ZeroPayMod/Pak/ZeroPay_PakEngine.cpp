@@ -258,13 +258,11 @@ TArray<FString> UZeroPay_PakEngine::GetFilesInPak(const FString& PakFilename)
     TArray<FString> PakItemsNames;
     if (Pak->IsValid())
     {
-        TArray<FPakFile::FFilenameIterator> Records;
+        // UE 5.9: FPakFile::FFilenameIterator is no longer copyable; collect the
+        // filenames directly (identical enumeration, deleted entries still excluded).
         for (FPakFile::FFilenameIterator It(*Pak, false); It; ++It)
-            Records.Add(It);
-
-        for (auto& It : Records)
         {
-                PakItemsNames.Add(It.Filename());
+            PakItemsNames.Add(It.Filename());
         }
     }
 

@@ -45,8 +45,8 @@ UVRMountComponent::UVRMountComponent(const FObjectInitializer& ObjectInitializer
 	SecondarySlotRange = 100.f;
 	GripPriority = 1;
 
-	FlipingZone = 0.4;
-	FlipReajustYawSpeed = 7.7;
+	FlipingZone = 0.4f;
+	FlipReajustYawSpeed = 7.7f;
 
 	// Set to only overlap with things so that its not ruined by touching over actors
 	this->SetCollisionResponseToAllChannels(ECollisionResponse::ECR_Overlap);
@@ -81,9 +81,12 @@ void UVRMountComponent::PreReplication(IRepChangedPropertyTracker & ChangedPrope
 	// Don't replicate if set to not do it
 	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(UVRMountComponent, GameplayTags, bRepGameplayTags);
 
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	if (!IRISNetReplication::IsIris(this))
+	{
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	}
 }
 
 void UVRMountComponent::OnRegister()
@@ -514,7 +517,9 @@ void UVRMountComponent::GetGripStiffnessAndDamping_Implementation(float &GripSti
 
 FBPAdvGripSettings UVRMountComponent::AdvancedGripSettings_Implementation()
 {
-	return FBPAdvGripSettings(GripPriority);
+	FBPAdvGripSettings GripSettings(GripPriority);
+	GripSettings.bDisallowSettingPositionOnClientAuthDrop = true;
+	return GripSettings;
 }
 
 float UVRMountComponent::GripBreakDistance_Implementation()

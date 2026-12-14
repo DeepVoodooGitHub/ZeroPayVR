@@ -40,14 +40,13 @@
 		},
 		{
 			"Name": "ZeroPayEditorButtonsPlugin",
-			"Enabled": true
+			"Enabled": true,
+			"TargetAllowList": [
+				"Editor"
+			]
 		},
 		{
 			"Name": "ZeroPayModCore",
-			"Enabled": true
-		},
-		{
-			"Name": "ZeroPayEditorButtonsPlugin",
 			"Enabled": true
 		}
 	]

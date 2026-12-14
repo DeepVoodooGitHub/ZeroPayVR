@@ -42,7 +42,8 @@ MSVC_PRAGMA(warning(pop))
 #endif	// USING_CODE_ANALYSIS
 
 #include <steam/isteamapps.h>
-#include <steam/isteamapplist.h>
+// UE 5.9 ships Steamworks SDK 1.64, which no longer provides ISteamAppList (isteamapplist.h).
+// It was only referenced by commented-out code in AdvancedSteamFriendsLibrary.cpp.
 //#include <OnlineSubsystemSteamTypes.h>
 #pragma pop_macro("ARRAY_COUNT")
 

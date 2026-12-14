@@ -475,9 +475,9 @@ float UAISense_Sight_VR::Update()
 
 #if AISENSE_SIGHT_TIMESLICING_DEBUG
 	SlicingInfo.Stop();
-	UE_LOG(LogAIPerception, VeryVerbose, TEXT("UAISense_Sight::Update processed %d sources %s [time slice limited? %d]"), NumQueriesProcessed, *SlicingInfo.ToString(), bHitTimeSliceLimit ? 1 : 0);
+	UE_LOGF(LogAIPerception, VeryVerbose, "UAISense_Sight::Update processed %d sources %ls [time slice limited? %d]", NumQueriesProcessed, *SlicingInfo.ToString(), bHitTimeSliceLimit ? 1 : 0);
 #else
-	UE_LOG(LogAIPerception, VeryVerbose, TEXT("UAISense_Sight::Update processed %d sources [time slice limited? %d]"), NumQueriesProcessed, bHitTimeSliceLimit ? 1 : 0);
+	UE_LOGF(LogAIPerception, VeryVerbose, "UAISense_Sight::Update processed %d sources [time slice limited? %d]", NumQueriesProcessed, bHitTimeSliceLimit ? 1 : 0);
 #endif // AISENSE_SIGHT_TIMESLICING_DEBUG
 
 	if (QueryOperations.Num() > 0)
@@ -1117,7 +1117,7 @@ void UAISense_Sight_VR::RemoveAllQueriesByListener(const FPerceptionListener& Li
 	SCOPE_CYCLE_COUNTER(STAT_AI_Sense_Sight_RemoveByListener);
 	UE_MT_SCOPED_WRITE_ACCESS(QueriesListAccessDetector);
 
-	const uint32 ListenerId = Listener.GetListenerID();
+	const FPerceptionListenerID ListenerId = Listener.GetListenerID();
 
 	auto RemoveQuery = [&ListenerId, &OnRemoveFunc](TArray<FAISightQueryVR>& SightQueries, const int32 QueryIndex)->EReverseForEachResult
 	{
@@ -1185,7 +1185,7 @@ void UAISense_Sight_VR::RemoveAllQueriesToTarget_Internal(const FAISightTargetVR
 
 void UAISense_Sight_VR::OnListenerForgetsActor(const FPerceptionListener& Listener, AActor& ActorToForget)
 {
-	const uint32 ListenerId = Listener.GetListenerID();
+	const FPerceptionListenerID ListenerId = Listener.GetListenerID();
 	const uint32 TargetId = ActorToForget.GetUniqueID();
 
 	auto ForgetPreviousResult = [&ListenerId, &TargetId](FAISightQueryVR& SightQuery)->EForEachResult
@@ -1212,7 +1212,7 @@ void UAISense_Sight_VR::OnListenerForgetsAll(const FPerceptionListener& Listener
 {
 	UE_MT_SCOPED_WRITE_ACCESS(QueriesListAccessDetector);
 
-	const uint32 ListenerId = Listener.GetListenerID();
+	const FPerceptionListenerID ListenerId = Listener.GetListenerID();
 
 	auto ForgetPreviousResult = [&ListenerId](FAISightQueryVR& SightQuery)->EForEachResult
 	{

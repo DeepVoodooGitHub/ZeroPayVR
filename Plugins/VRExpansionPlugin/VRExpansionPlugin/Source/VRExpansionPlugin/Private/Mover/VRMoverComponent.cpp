@@ -29,7 +29,7 @@ FLayeredMove_VRMovement::FLayeredMove_VRMovement()
 	DurationMs = -1.0f;
 }
 
-bool FLayeredMove_VRMovement::IsFinished(float CurrentSimTimeMs) const
+bool FLayeredMove_VRMovement::IsFinished(double CurrentSimTimeMs) const
 {
 	// We never end the VR velocity injection
 	return false;
@@ -164,13 +164,13 @@ void AVRMoverBasePawn::BeginPlay()
 		{
 			// Add the persistant HMDlayered move addition
 			TSharedPtr<FLayeredMove_VRMovement> VRMoveLayer = MakeShared<FLayeredMove_VRMovement>();
-			CharacterMotionComponent->QueueLayeredMove(VRMoveLayer);
+			CharacterMotionComponent->QueueLayeredMove(FQueueLayeredMoveParams(VRMoveLayer));
 		}
 	}
 }
 
 
-UPrimitiveComponent* AVRMoverBasePawn::GetMovementBase() const
+UObject* AVRMoverBasePawn::GetMovementBaseObject() const
 {
 	return CharacterMotionComponent ? CharacterMotionComponent->GetMovementBase() : nullptr;
 }

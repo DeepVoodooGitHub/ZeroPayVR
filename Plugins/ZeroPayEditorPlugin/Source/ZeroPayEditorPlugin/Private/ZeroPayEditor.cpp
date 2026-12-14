@@ -585,7 +585,8 @@ void FZeroPayEditorModule::ValidateUGC()
 
 	char sFolderPath[512] = { 0 } ;
 	SteamApps()->GetAppInstallDir(1281150, sFolderPath, 512);
-	GameInstallPath = FText::FromString(FString::Printf(TEXT("%s\\Content\\Paks"), sFolderPath));
+	// Steam returns a UTF-8 char path; convert before formatting into a TCHAR string.
+	GameInstallPath = FText::FromString(FString::Printf(TEXT("%s\\Content\\Paks"), UTF8_TO_TCHAR(sFolderPath)));
 	
 	// All build paths, names, etc
 	FString ProjectPath = *FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()) + FString("CustomContent/UGC*");
@@ -1607,9 +1608,7 @@ bool FZeroPayEditorModule::SavePreviewImage(UTexture2D * texture, FString file)
 		RawImageData->Unlock();
 		return false;
 	}
-
-	RawImageData->Unlock();
-	return false ;
+	// (UE 5.9 / C4702: removed unreachable trailing Unlock()/return; both branches above already unlock and return.)
 }
 
 
@@ -1803,13 +1802,13 @@ void FZeroPayEditorModule::OnCallBack_StartItemUpdate(SubmitItemUpdateResult_t* 
 			case 9:
 			{
 				/* File not found */
-				sDeployProgress = FText::FromString(FString::Printf(TEXT("FAILED - The upload process failed, could not find the preview image OR UGC deleted on workshop (bad!)."), pResult->m_eResult));
+				sDeployProgress = FText::FromString(FString::Printf(TEXT("FAILED - The upload process failed, could not find the preview image OR UGC deleted on workshop (bad!).")));
 				break;
 			}
 			case 25:
 			{
 				/* File too big */
-				sDeployProgress = FText::FromString(FString::Printf(TEXT("FAILED - The upload process failed, the preview image needs to be < 1Mb (or something else is broken)"), pResult->m_eResult));
+				sDeployProgress = FText::FromString(FString::Printf(TEXT("FAILED - The upload process failed, the preview image needs to be < 1Mb (or something else is broken)")));
 				break;
 			}
 			default:

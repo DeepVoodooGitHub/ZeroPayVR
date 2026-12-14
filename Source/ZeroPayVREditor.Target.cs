@@ -8,8 +8,8 @@ public class ZeroPayVREditorTarget : TargetRules
 	public ZeroPayVREditorTarget(TargetInfo Target) : base(Target)
 	{
         Type = TargetType.Editor;
-        DefaultBuildSettings = BuildSettingsVersion.V5;
-        IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_5;
+        DefaultBuildSettings = BuildSettingsVersion.V8;
+        IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_9;
 
         Type = TargetType.Editor;
         ExtraModuleNames.AddRange(new string[] { "ZeroPayVR", "VRExpansionPlugin" });

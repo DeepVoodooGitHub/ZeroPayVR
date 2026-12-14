@@ -14,11 +14,13 @@
 #include "GameFramework/WorldSettings.h"
 #include "IXRSystemAssets.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "MotionDelayBuffer.h"
 #include "UObject/VRObjectVersion.h"
 #include "UObject/UObjectGlobals.h" // for FindObject<>
 #include "IXRTrackingSystem.h"
 #include "IXRSystemAssets.h"
+#include "SceneView.h"
 #include "DrawDebugHelpers.h"
 #include "TimerManager.h"
 #include "VRBaseCharacter.h"
@@ -81,6 +83,60 @@ namespace {
 	in the middle of being accessed by the render thread */
 	FCriticalSection CritSect;
 
+	/** Radius around the component origin that holds every collision shape a component sweep tests, at any rotation.
+	Returns 0 when there are no valid bodies to measure. */
+	float GetSweepShapeRadius(UPrimitiveComponent* Prim)
+	{
+		FVector Farthest = FVector::ZeroVector;
+
+		auto AddBody = [&Farthest](const FBodyInstance* Body)
+		{
+			if (Body && Body->IsValidBodyInstance())
+			{
+				const FBox LocalBox = Body->GetBodyBoundsLocal();
+				if (LocalBox.IsValid)
+				{
+					Farthest.X = FMath::Max(Farthest.X, FMath::Max(FMath::Abs(LocalBox.Min.X), FMath::Abs(LocalBox.Max.X)));
+					Farthest.Y = FMath::Max(Farthest.Y, FMath::Max(FMath::Abs(LocalBox.Min.Y), FMath::Abs(LocalBox.Max.Y)));
+					Farthest.Z = FMath::Max(Farthest.Z, FMath::Max(FMath::Abs(LocalBox.Min.Z), FMath::Abs(LocalBox.Max.Z)));
+				}
+			}
+		};
+
+		// The engine sweeps every body of a skeletal mesh from the component origin
+		if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(Prim))
+		{
+			for (const FBodyInstance* Body : SkelComp->Bodies)
+			{
+				AddBody(Body);
+			}
+		}
+		else
+		{
+			AddBody(Prim->GetBodyInstance());
+		}
+
+		return (float)Farthest.Size();
+	}
+
+	/** Broad check for the hybrid with sweep grip: one box overlap around everything the component sweeps can touch between Start and End.
+	False means no sweep can block, true means the full sweeps still need to run. */
+	bool HybridSweepMayBlock(const UWorld* World, UPrimitiveComponent* Prim, const FVector& Start, const FVector& End, const FComponentQueryParams& Params)
+	{
+		if (!World || !Prim || Prim->IsZeroExtent())
+			return true;
+
+		const float Radius = GetSweepShapeRadius(Prim);
+		if (Radius <= UE_KINDA_SMALL_NUMBER)
+			return true;
+
+		FBox SweepBox(Start, Start);
+		SweepBox += End;
+		SweepBox = SweepBox.ExpandBy(Radius + 1.0f);
+
+		return World->OverlapBlockingTestByChannel(SweepBox.GetCenter(), FQuat::Identity, Prim->GetCollisionObjectType(), FCollisionShape::MakeBox(SweepBox.GetExtent()), Params, FCollisionResponseParams(Prim->GetCollisionResponseToChannels()));
+	}
+
 } // anonymous namespace
 
 namespace GripUEMotionController {
@@ -140,7 +196,7 @@ namespace GripMotionControllerCvars
 		DrawDebugGripCOM,
 		TEXT("When on, will draw debug speheres for physics grips COM.\n")
 		TEXT("0: Disable, 1: Enable"),
-		ECVF_Default);
+		ECVF_Cheat);
 }
 
   //=============================================================================
@@ -249,7 +305,7 @@ void UGripMotionControllerComponent::RegisterEndPhysicsTick(bool bRegister)
 void UGripMotionControllerComponent::EndPhysicsTickComponent(FGripComponentEndPhysicsTickFunction& ThisTickFunction)
 {
 
-	if (!IsValid(this))
+	if (!IsValidChecked(this))
 		return;
 
 	// Now check if we should turn off any post physics ticking
@@ -1223,7 +1279,7 @@ void UGripMotionControllerComponent::SetGripStiffnessAndDamping(
 		DIRTY_GRIPPED_OBJECTS();
 
 		Result = EBPVRResultSwitch::OnSucceeded;
-		SetGripConstraintStiffnessAndDamping(&GrippedObjects[fIndex]);
+		SetGripConstraintStiffnessAndDamping(&GrippedObjects[fIndex], !GrippedObjects[fIndex].bColliding);
 		//return;
 	}
 	else
@@ -1250,10 +1306,59 @@ void UGripMotionControllerComponent::SetGripStiffnessAndDamping(
 			DIRTY_LOCALLY_GRIPPED_OBJECTS();
 
 			Result = EBPVRResultSwitch::OnSucceeded;
-			SetGripConstraintStiffnessAndDamping(&LocallyGrippedObjects[fIndex]);
+			SetGripConstraintStiffnessAndDamping(&LocallyGrippedObjects[fIndex], !LocallyGrippedObjects[fIndex].bColliding);
 		//	return;
 		}
 	}
+}
+
+void UGripMotionControllerComponent::SetGripAdvancedGripSettings(
+	const FBPActorGripInformation& Grip,
+	EBPVRResultSwitch& Result,
+	uint8 GripPriority,
+	bool bSetOwnerOnGrip,
+	bool bDisallowLerping,
+	bool bDisallowSettingPositionOnClientAuthDrop
+)
+{
+	Result = EBPVRResultSwitch::OnFailed;
+	int fIndex = GrippedObjects.Find(Grip);
+
+	if (fIndex != INDEX_NONE)
+	{
+		GrippedObjects[fIndex].AdvancedGripSettings.GripPriority = GripPriority;
+		GrippedObjects[fIndex].AdvancedGripSettings.bSetOwnerOnGrip = bSetOwnerOnGrip;
+		GrippedObjects[fIndex].AdvancedGripSettings.bDisallowLerping = bDisallowLerping;
+		GrippedObjects[fIndex].AdvancedGripSettings.bDisallowSettingPositionOnClientAuthDrop = bDisallowSettingPositionOnClientAuthDrop;
+
+		DIRTY_GRIPPED_OBJECTS();
+
+		Result = EBPVRResultSwitch::OnSucceeded;
+	}
+	else
+	{
+		fIndex = LocallyGrippedObjects.Find(Grip);
+
+		if (fIndex != INDEX_NONE)
+		{
+			GrippedObjects[fIndex].AdvancedGripSettings.GripPriority = GripPriority;
+			GrippedObjects[fIndex].AdvancedGripSettings.bSetOwnerOnGrip = bSetOwnerOnGrip;
+			GrippedObjects[fIndex].AdvancedGripSettings.bDisallowLerping = bDisallowLerping;
+			GrippedObjects[fIndex].AdvancedGripSettings.bDisallowSettingPositionOnClientAuthDrop = bDisallowSettingPositionOnClientAuthDrop;
+
+			if (IsLocallyControlled() && !IsServer() && !IsTornOff() && LocallyGrippedObjects[fIndex].GripMovementReplicationSetting == EGripMovementReplicationSettings::ClientSide_Authoritive)
+			{
+				FBPActorGripInformation GripInfo = LocallyGrippedObjects[fIndex];
+				Server_NotifyLocalGripAddedOrChanged(GripInfo);
+			}
+
+			DIRTY_LOCALLY_GRIPPED_OBJECTS();
+
+			Result = EBPVRResultSwitch::OnSucceeded;
+		}
+	}
+
+
 }
 
 FTransform UGripMotionControllerComponent::CreateGripRelativeAdditionTransform_BP(
@@ -1394,7 +1499,7 @@ bool UGripMotionControllerComponent::GripObjectByInterface(UObject* ObjectToGrip
 		else
 		{
 			// No interface, no grip
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController GripObjectByInterface was called on an object that doesn't implement the interface and doesn't have a parent that implements the interface!"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController GripObjectByInterface was called on an object that doesn't implement the interface and doesn't have a parent that implements the interface!");
 			return false;
 		}
 	}
@@ -1453,7 +1558,7 @@ bool UGripMotionControllerComponent::GripObjectByInterface(UObject* ObjectToGrip
 		else
 		{
 			// No interface, no grip
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController GripObjectByInterface was called on an object that doesn't implement the interface and doesn't have a parent that implements the interface!"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController GripObjectByInterface was called on an object that doesn't implement the interface and doesn't have a parent that implements the interface!");
 			return false;
 		}
 	}
@@ -1558,19 +1663,19 @@ bool UGripMotionControllerComponent::GripActor(
 
 	if (!IsServer() && !bIsLocalGrip)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was called on the client side as a replicated grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was called on the client side as a replicated grip");
 		return false;
 	}
 
 	if (!ActorToGrip || !IsValid(ActorToGrip))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was passed an invalid or pending kill actor"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was passed an invalid or pending kill actor");
 		return false;
 	}
 
 	if (GetIsObjectHeld(ActorToGrip))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was passed an already gripped actor"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was passed an already gripped actor");
 		return false;
 	}
 
@@ -1578,14 +1683,14 @@ bool UGripMotionControllerComponent::GripActor(
 
 	if (!root)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController tried to grip an actor without a UPrimitiveComponent Root"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController tried to grip an actor without a UPrimitiveComponent Root");
 		return false; // Need a primitive root
 	}
 
 	// Has to be movable to work
 	if (root->Mobility != EComponentMobility::Movable && (GripCollisionType != EGripCollisionType::CustomGrip && GripCollisionType != EGripCollisionType::EventsOnly))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController tried to grip an actor set to static mobility not with a Custom Grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController tried to grip an actor set to static mobility not with a Custom Grip");
 		return false; // It is not movable, can't grip it
 	}
 
@@ -1803,7 +1908,7 @@ bool UGripMotionControllerComponent::DropActor(AActor* ActorToDrop, bool bSimula
 {
 	if (!ActorToDrop)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was passed an invalid actor"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was passed an invalid actor");
 		return false;
 	}
 
@@ -1814,7 +1919,7 @@ bool UGripMotionControllerComponent::DropActor(AActor* ActorToDrop, bool bSimula
 
 	if (!IsServer())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was called on the client side with a replicated grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was called on the client side with a replicated grip");
 		return false;
 	}
 
@@ -1847,26 +1952,26 @@ bool UGripMotionControllerComponent::GripComponent(
 
 	if (!IsServer() && !bIsLocalGrip)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was called on the client side with a replicating grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was called on the client side with a replicating grip");
 		return false;
 	}
 
 	if (!ComponentToGrip || !IsValid(ComponentToGrip))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was passed an invalid or pending kill component"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was passed an invalid or pending kill component");
 		return false;
 	}
 
 	if (GetIsObjectHeld(ComponentToGrip))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController grab function was passed an already gripped component"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController grab function was passed an already gripped component");
 		return false;
 	}
 
 	// Has to be movable to work
 	if (ComponentToGrip->Mobility != EComponentMobility::Movable && (GripCollisionType != EGripCollisionType::CustomGrip && GripCollisionType != EGripCollisionType::EventsOnly))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController tried to grip a component set to static mobility not in CustomGrip mode"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController tried to grip a component set to static mobility not in CustomGrip mode");
 		return false; // It is not movable, can't grip it
 	}
 
@@ -2076,7 +2181,7 @@ bool UGripMotionControllerComponent::DropComponent(UPrimitiveComponent * Compone
 	// If we aren't the server then fail out
 	if (!IsServer())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was called on the client side for a replicated grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was called on the client side for a replicated grip");
 		return false;
 	}
 
@@ -2089,7 +2194,7 @@ bool UGripMotionControllerComponent::DropComponent(UPrimitiveComponent * Compone
 	}
 	else
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was passed an invalid component"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was passed an invalid component");
 		return false;
 	}
 
@@ -2110,13 +2215,13 @@ bool UGripMotionControllerComponent::DropGrip_Implementation(const FBPActorGripI
 	{
 		if (!bIsServer)
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was called on the client side for a replicated grip"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was called on the client side for a replicated grip");
 			return false;
 		}
 
 		if (!GrippedObjects.Find(Grip, FoundIndex)) // This auto checks if Actor and Component are valid in the == operator
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was passed an invalid drop"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was passed an invalid drop");
 			return false;
 		}
 
@@ -2156,7 +2261,7 @@ bool UGripMotionControllerComponent::DropGrip_Implementation(const FBPActorGripI
 
 	if(!PrimComp)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop function was passed an invalid drop or CleanUpBadGrip wascalled"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop function was passed an invalid drop or CleanUpBadGrip wascalled");
 		//return false;
 	}
 	else
@@ -2241,13 +2346,13 @@ bool UGripMotionControllerComponent::DropAndSocketObject(const FTransform_NetQua
 {
 	if (!SocketingParent)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid socketing parent"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid socketing parent");
 		return false;
 	}
 
 	if (!ObjectToDrop && GripIDToDrop == INVALID_VRGRIP_ID)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid object"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid object");
 		return false;
 	}
 
@@ -2267,7 +2372,7 @@ bool UGripMotionControllerComponent::DropAndSocketObject(const FTransform_NetQua
 	{
 		if (!IsServer())
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was called on the client side for a replicated grip"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was called on the client side for a replicated grip");
 			return false;
 		}
 
@@ -2282,7 +2387,7 @@ bool UGripMotionControllerComponent::DropAndSocketObject(const FTransform_NetQua
 		}
 		else
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid drop"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid drop");
 			return false;
 		}
 	}
@@ -2302,7 +2407,7 @@ bool UGripMotionControllerComponent::DropAndSocketGrip_Implementation(const FBPA
 {
 	if (!SocketingParent || !IsValid(SocketingParent))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid socketing parent"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid socketing parent");
 		return false;
 	}
 
@@ -2318,7 +2423,7 @@ bool UGripMotionControllerComponent::DropAndSocketGrip_Implementation(const FBPA
 	{
 		if (!IsServer())
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was called on the client side for a replicated grip"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was called on the client side for a replicated grip");
 			return false;
 		}
 
@@ -2330,7 +2435,7 @@ bool UGripMotionControllerComponent::DropAndSocketGrip_Implementation(const FBPA
 		}
 		else
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid drop"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid drop");
 			return false;
 		}
 	}
@@ -2347,7 +2452,7 @@ bool UGripMotionControllerComponent::DropAndSocketGrip_Implementation(const FBPA
 
 	if (!PrimComp)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid drop or CleanUpBadGrip wascalled"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid drop or CleanUpBadGrip wascalled");
 		//return false;
 	}
 
@@ -2355,7 +2460,7 @@ bool UGripMotionControllerComponent::DropAndSocketGrip_Implementation(const FBPA
 
 	if (!GrippedObject || !IsValid(GrippedObject))
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController drop and socket function was passed an invalid or pending kill gripped object"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController drop and socket function was passed an invalid or pending kill gripped object");
 		return false;
 	}
 
@@ -2471,11 +2576,11 @@ void UGripMotionControllerComponent::Socket_Implementation(UObject * ObjectToSoc
 	{
 		if (!SocketingParent || !SocketingParent->IsValidLowLevelFast())
 		{
-			UE_LOG(LogVRMotionController, Error, TEXT("VRGripMotionController Socket_Implementation was called with an invalid Socketing Parent object"));
+			UE_LOGF(LogVRMotionController, Error, "VRGripMotionController Socket_Implementation was called with an invalid Socketing Parent object");
 		}
 		else
 		{
-			UE_LOG(LogVRMotionController, Error, TEXT("VRGripMotionController Socket_Implementation was called with an invalid Object to Socket"));
+			UE_LOGF(LogVRMotionController, Error, "VRGripMotionController Socket_Implementation was called with an invalid Object to Socket");
 		}
 		return;
 	}
@@ -2837,12 +2942,6 @@ bool UGripMotionControllerComponent::NotifyGrip(FBPActorGripInformation &NewGrip
 				// Only doing this for actor grips
 				if (NewGrip.AdvancedGripSettings.bSetOwnerOnGrip)
 				{
-#if 0
-					/* JBH - Assign this immediately, for local clients can perform "is owning client" logic.. */
-					/* Disabled this again as it was causing issues grabbing a magazine of a previously grabbed gun (which was lying on the ground) - NM, not the issue - still leaving it off until I remember why I did it */
-					pActor->SetOwner(OwningPawn);
-#endif
-
 					if (IsServer())
 					{
 						pActor->SetOwner(OwningPawn);
@@ -3925,7 +4024,7 @@ bool UGripMotionControllerComponent::AddSecondaryAttachmentPoint(UObject * Gripp
 		// Replicated grips need to be called from server side
 		if (!IsServer())
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called on the client side with a replicated grip"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called on the client side with a replicated grip");
 			return false;
 		}
 
@@ -3964,7 +4063,7 @@ bool UGripMotionControllerComponent::AddSecondaryAttachmentToGrip(const FBPActor
 {
 	if (!SecondaryPointComponent)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called with a bad secondary component target!"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called with a bad secondary component target!");
 		return false;
 	}
 
@@ -3982,20 +4081,20 @@ bool UGripMotionControllerComponent::AddSecondaryAttachmentToGrip(const FBPActor
 
 	if (!GripToUse || GripToUse->GripID == INVALID_VRGRIP_ID)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called with a bad grip! It was not valid / found."));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called with a bad grip! It was not valid / found.");
 		return false;
 	}
 
 	if (!GripToUse->GrippedObject)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called with a bad grip (gripped object invalid)!"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called with a bad grip (gripped object invalid)!");
 		return false;
 	}
 
 	// Replicated grips need to be called from server side
 	if (!bWasLocal && !IsServer())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called on the client side with a replicated grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called on the client side with a replicated grip");
 		return false;
 	}
 
@@ -4007,7 +4106,7 @@ bool UGripMotionControllerComponent::AddSecondaryAttachmentToGrip(const FBPActor
 
 		if (SecondaryType == ESecondaryGripType::SG_None)
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was called on an interface object set to SG_None!"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was called on an interface object set to SG_None!");
 			return false;
 		}
 	}
@@ -4035,7 +4134,7 @@ bool UGripMotionControllerComponent::AddSecondaryAttachmentToGrip(const FBPActor
 
 	if (!root)
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController add secondary attachment function was unable to get root component or gripped component."));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController add secondary attachment function was unable to get root component or gripped component.");
 		return false;
 	}
 
@@ -4122,7 +4221,7 @@ bool UGripMotionControllerComponent::RemoveSecondaryAttachmentPoint(UObject * Gr
 	{
 		if (!IsServer())
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController remove secondary attachment function was called on the client side for a replicating grip"));
+			UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController remove secondary attachment function was called on the client side for a replicating grip");
 			return false;
 		}
 
@@ -4173,7 +4272,7 @@ bool UGripMotionControllerComponent::RemoveSecondaryAttachmentFromGrip(const FBP
 
 	if (GripToUse && !bWasLocal && !IsServer())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("VRGripMotionController remove secondary attachment function was called on the client side for a replicating grip"));
+		UE_LOGF(LogVRMotionController, Warning, "VRGripMotionController remove secondary attachment function was called on the client side for a replicating grip");
 		return false;
 	}
 
@@ -4316,7 +4415,7 @@ bool UGripMotionControllerComponent::TeleportMoveGrippedActor(AActor * GrippedAc
 
 	FBPActorGripInformation * GripInfo = LocallyGrippedObjects.FindByKey(GrippedActorToMove);
 	if (!GripInfo)
-		GrippedObjects.FindByKey(GrippedActorToMove);
+		GripInfo = GrippedObjects.FindByKey(GrippedActorToMove);
 
 	if (GripInfo)
 	{
@@ -4333,7 +4432,7 @@ bool UGripMotionControllerComponent::TeleportMoveGrippedComponent(UPrimitiveComp
 
 	FBPActorGripInformation * GripInfo = LocallyGrippedObjects.FindByKey(ComponentToMove);
 	if (!GripInfo)
-		GrippedObjects.FindByKey(ComponentToMove);
+		GripInfo = GrippedObjects.FindByKey(ComponentToMove);
 
 	if (GripInfo)
 	{
@@ -4468,7 +4567,7 @@ bool UGripMotionControllerComponent::TeleportMoveGrip_Impl(FBPActorGripInformati
 		case EGripInterfaceTeleportBehavior::DropOnTeleport:
 		{
 			return false;
-		}break;
+		}
 		default:break;
 		}
 	}
@@ -4510,7 +4609,7 @@ bool UGripMotionControllerComponent::TeleportMoveGrip_Impl(FBPActorGripInformati
 
 	if (!WorldTransform.IsValid())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("Something went wrong, TeleportGrip_Impl's target transform contained NAN."));
+		UE_LOGF(LogVRMotionController, Warning, "Something went wrong, TeleportGrip_Impl's target transform contained NAN.");
 		return false;
 	}
 	
@@ -4550,7 +4649,7 @@ bool UGripMotionControllerComponent::TeleportMoveGrip_Impl(FBPActorGripInformati
 	{
 		if (WorldTransform.ContainsNaN())
 		{
-			UE_LOG(LogVRMotionController, Error, TEXT("Failed to teleport grip, bad transform, NaN detected with object: %s"), *Grip.GrippedObject->GetName());
+			UE_LOGF(LogVRMotionController, Error, "Failed to teleport grip, bad transform, NaN detected with object: %ls", *Grip.GrippedObject->GetName());
 			return false;
 		}
 		else if (!WorldTransform.GetRotation().IsNormalized())
@@ -4559,12 +4658,12 @@ bool UGripMotionControllerComponent::TeleportMoveGrip_Impl(FBPActorGripInformati
 
 			if (!WorldTransform.IsValid())
 			{
-				UE_LOG(LogVRMotionController, Error, TEXT("Failed to teleport grip, bad transform, rotation normalization issue: %s"), *Grip.GrippedObject->GetName());
+				UE_LOGF(LogVRMotionController, Error, "Failed to teleport grip, bad transform, rotation normalization issue: %ls", *Grip.GrippedObject->GetName());
 				return false;
 			}
 			else
 			{
-				UE_LOG(LogVRMotionController, Error, TEXT("Error during teleport grip, rotation not normalized for object: %s"), *Grip.GrippedObject->GetName());
+				UE_LOGF(LogVRMotionController, Error, "Error during teleport grip, rotation not normalized for object: %ls", *Grip.GrippedObject->GetName());
 			}
 		}
 	}
@@ -5016,7 +5115,7 @@ bool UGripMotionControllerComponent::GetGripWorldTransform(TArray<UVRGripScriptB
 
 	if (bHasValidTransform && !WorldTransform.IsValid())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("Something went wrong, GetGripWorldTransform tried to return NAN!."));
+		UE_LOGF(LogVRMotionController, Warning, "Something went wrong, GetGripWorldTransform tried to return NAN!.");
 		bHasValidTransform = false;
 	}
 
@@ -5031,7 +5130,7 @@ void UGripMotionControllerComponent::TickGrip(float DeltaTime)
 	if (PhysicsGrips.Num() > (GrippedObjects.Num() + LocallyGrippedObjects.Num()))
 	{
 		CleanUpBadPhysicsHandles();
-		UE_LOG(LogVRMotionController, Warning, TEXT("Something went wrong, there were too many physics handles for how many grips exist! Cleaned up bad handles."));
+		UE_LOGF(LogVRMotionController, Warning, "Something went wrong, there were too many physics handles for how many grips exist! Cleaned up bad handles.");
 	}
 	//check(PhysicsGrips.Num() <= (GrippedObjects.Num() + LocallyGrippedObjects.Num()));
 
@@ -5498,16 +5597,13 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 							return true;
 						});
 
+						bool bWasColliding = Grip->bColliding;
+
 						TArray<FHitResult> Hits;
 						// Checking both current and next position for overlap using this grip type
 						// Switched over to component sweep because it picks up on pivot offsets without me manually calculating it
 						if (Grip->bLockHybridGrip)
 						{
-							if (!Grip->bColliding)
-							{
-								SetGripConstraintStiffnessAndDamping(Grip, false);
-							}
-
 							Grip->bColliding = true;
 						}
 						else if (GetWorld()->ComponentSweepMulti(Hits, root, root->GetComponentLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
@@ -5520,8 +5616,6 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 
 							if (CollisionIgnoreSubsystem->HasCollisionIgnorePairs())
 							{
-
-								bool bOriginalColliding = Grip->bColliding;
 								// Pre-set this so it falls back to false if none of these hits are valid
 								Grip->bColliding = false;
 
@@ -5529,42 +5623,20 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 								{
 									if (Hit.bBlockingHit && !CollisionIgnoreSubsystem->AreComponentsIgnoringCollisions(root, Hit.Component.Get()))
 									{
-										if (!bOriginalColliding)
-										{
-											SetGripConstraintStiffnessAndDamping(Grip, false);
-										}
 										Grip->bColliding = true;
 										break;
 									}
 								}
-
-								if (!Grip->bColliding)
-								{
-									if (bOriginalColliding)
-									{
-										SetGripConstraintStiffnessAndDamping(Grip, true);
-									}
-								}
-
-
-							}
-							else
-							{
-								if (!Grip->bColliding)
-								{
-									SetGripConstraintStiffnessAndDamping(Grip, false);
-								}
-								//Grip->bColliding = true;
 							}
 						}
 						else
 						{
-							if (Grip->bColliding)
-							{
-								SetGripConstraintStiffnessAndDamping(Grip, true);
-							}
-
 							Grip->bColliding = false;
+						}
+
+						if (Grip->bColliding != bWasColliding)
+						{
+							SetGripConstraintStiffnessAndDamping(Grip, !Grip->bColliding);
 						}
 
 					}break;
@@ -5613,6 +5685,11 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 						if (Grip->bLockHybridGrip)
 						{
 							Grip->bColliding = true;
+						}
+						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit
+						else if (!HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
+						{
+							Grip->bColliding = false;
 						}
 						// Check our target rotation
 						else if (GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
@@ -5918,14 +5995,14 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 
 						if (!root->GetAttachParent() || root->IsSimulatingPhysics())
 						{
-							UE_LOG(LogVRMotionController, Warning, TEXT("Attachment Grip was missing attach parent - Attempting to Re-attach"));
+							UE_LOGF(LogVRMotionController, Warning, "Attachment Grip was missing attach parent - Attempting to Re-attach");
 
 							if (HasGripMovementAuthority(*Grip) || IsServer())
 							{
 								root->SetSimulatePhysics(false);
 								if (root->AttachToComponent(IsValid(CustomPivotComponent) ? CustomPivotComponent.Get() : this, FAttachmentTransformRules::KeepWorldTransform))
 								{
-									UE_LOG(LogVRMotionController, Warning, TEXT("Re-attached"));
+									UE_LOGF(LogVRMotionController, Warning, "Re-attached");
 									if (!root->GetRelativeTransform().Equals(RelativeTrans))
 									{
 										root->SetRelativeTransform(RelativeTrans);
@@ -6007,7 +6084,7 @@ void UGripMotionControllerComponent::CleanUpBadGrip(TArray<FBPActorGripInformati
 	if (IsServer() || HasGripAuthority(GrippedObjectsArray[GripIndex]))
 	{
 		DropGrip_Implementation(GrippedObjectsArray[GripIndex], false);
-		UE_LOG(LogVRMotionController, Warning, TEXT("Gripped object was null or destroying, auto dropping it"));
+		UE_LOGF(LogVRMotionController, Warning, "Gripped object was null or destroying, auto dropping it");
 	}
 	else
 	{
@@ -6023,7 +6100,7 @@ void UGripMotionControllerComponent::CleanUpBadPhysicsHandles()
 	{
 		FBPActorGripInformation * GripInfo = LocallyGrippedObjects.FindByKey(PhysicsGrips[g].GripID);
 		if(!GripInfo)
-			GrippedObjects.FindByKey(PhysicsGrips[g].GripID);
+			GripInfo = GrippedObjects.FindByKey(PhysicsGrips[g].GripID);
 
 		if (!GripInfo)
 		{
@@ -6162,44 +6239,48 @@ bool UGripMotionControllerComponent::DestroyPhysicsHandle(const FBPActorGripInfo
 		return true;
 	}
 
-	UPrimitiveComponent *root = Grip.GetGrippedComponent();
-	AActor * pActor = Grip.GetGrippedActor();
-
-	if (!root && pActor)
-		root = Cast<UPrimitiveComponent>(pActor->GetRootComponent());
-
-	if (root)
+	if (IsValid(Grip.GrippedObject))
 	{
-		if (FBodyInstance * rBodyInstance = root->GetBodyInstance(Grip.GrippedBoneName))
+
+		UPrimitiveComponent* root = Grip.GetGrippedComponent();
+		AActor* pActor = Grip.GetGrippedActor();
+
+		if (!root && pActor)
+			root = Cast<UPrimitiveComponent>(pActor->GetRootComponent());
+
+		if (root)
 		{
-			// #TODO: Should this be done on drop instead?
-			// Remove event registration
-			if (!bSkipUnregistering)
+			if (FBodyInstance* rBodyInstance = root->GetBodyInstance(Grip.GrippedBoneName))
 			{
-				if (rBodyInstance->OnRecalculatedMassProperties().IsBoundToObject(this))
+				// #TODO: Should this be done on drop instead?
+				// Remove event registration
+				if (!bSkipUnregistering)
 				{
-					rBodyInstance->OnRecalculatedMassProperties().RemoveAll(this);
-				}
-			}
-
-			if (HandleInfo->bSetCOM)
-			{
-				// Reset center of mass to zero
-				// Get our original values
-				FVector vel = rBodyInstance->GetUnrealWorldVelocity();
-				FVector aVel = rBodyInstance->GetUnrealWorldAngularVelocityInRadians();
-				FVector originalCOM = rBodyInstance->GetCOMPosition();
-
-				if (rBodyInstance->IsValidBodyInstance() && rBodyInstance->BodySetup.IsValid())
-				{
-					rBodyInstance->UpdateMassProperties();
+					if (rBodyInstance->OnRecalculatedMassProperties().IsBoundToObject(this))
+					{
+						rBodyInstance->OnRecalculatedMassProperties().RemoveAll(this);
+					}
 				}
 
-				if (rBodyInstance->IsInstanceSimulatingPhysics())
+				if (HandleInfo->bSetCOM)
 				{
-					// Offset the linear velocity by the new COM position and set it
-					vel += FVector::CrossProduct(aVel, rBodyInstance->GetCOMPosition() - originalCOM);
-					rBodyInstance->SetLinearVelocity(vel, false);
+					// Reset center of mass to zero
+					// Get our original values
+					FVector vel = rBodyInstance->GetUnrealWorldVelocity();
+					FVector aVel = rBodyInstance->GetUnrealWorldAngularVelocityInRadians();
+					FVector originalCOM = rBodyInstance->GetCOMPosition();
+
+					if (rBodyInstance->IsValidBodyInstance() && rBodyInstance->BodySetup.IsValid())
+					{
+						rBodyInstance->UpdateMassProperties();
+					}
+
+					if (rBodyInstance->IsInstanceSimulatingPhysics())
+					{
+						// Offset the linear velocity by the new COM position and set it
+						vel += FVector::CrossProduct(aVel, rBodyInstance->GetCOMPosition() - originalCOM);
+						rBodyInstance->SetLinearVelocity(vel, false);
+					}
 				}
 			}
 		}
@@ -6693,7 +6774,7 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 			}
 			else
 			{
-				if (NewGrip.GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
+				if (NewGrip.GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics && !NewGrip.bColliding)
 				{
 					// Do not effect damping, just increase stiffness so that it is stronger
 					// Default multiplier
@@ -6892,7 +6973,7 @@ bool UGripMotionControllerComponent::SetGripConstraintStiffnessAndDamping(const 
 					}
 					else
 					{
-						if (Grip->GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
+						if (bUseHybridMultiplier && Grip->GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
 						{
 							// Do not effect damping, just increase stiffness so that it is stronger
 							// Default multiplier
@@ -7020,7 +7101,7 @@ void UGripMotionControllerComponent::UpdatePhysicsHandleTransform(const FBPActor
 
 	if (!NewTransform.IsValid())
 	{
-		UE_LOG(LogVRMotionController, Warning, TEXT("Something went wrong, UpdatePhysicsHandeTransforms target transform contained NAN!."));
+		UE_LOGF(LogVRMotionController, Warning, "Something went wrong, UpdatePhysicsHandeTransforms target transform contained NAN!.");
 		return;
 	}
 
@@ -7091,7 +7172,7 @@ bool UGripMotionControllerComponent::CheckComponentWithSweep(UPrimitiveComponent
 #if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 		if (!root->IsRegistered())
 		{
-			UE_LOG(LogVRMotionController, Warning, TEXT("MovedComponent %s not initialized in grip motion controller"), *root->GetFullName());
+			UE_LOGF(LogVRMotionController, Warning, "MovedComponent %ls not initialized in grip motion controller", *root->GetFullName());
 		}
 #endif
 
@@ -7230,8 +7311,15 @@ void UGripMotionControllerComponent::ApplyTrackingParameters(FVector& OriginalPo
 
 					if (IsValid(AttachChar) && !AttachChar->bRetainRoomscale)
 					{
-						FRotator StoredCameraRotOffset = UVRExpansionFunctionLibrary::GetHMDPureYaw_I(curRot.Rotator());
-						LastLocationForLateUpdate += StoredCameraRotOffset.RotateVector(FVector(AttachChar->VRRootReference->VRCapsuleOffset.X, AttachChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+						if (AttachChar->VRMovementReference && AttachChar->VRMovementReference->GetReplicatedMovementMode() == EVRConjoinedMovementModes::C_VRMOVE_Seated)
+						{
+
+						}
+						else
+						{
+							FRotator StoredCameraRotOffset = UVRExpansionFunctionLibrary::GetHMDPureYaw_I(curRot.Rotator());
+							LastLocationForLateUpdate += StoredCameraRotOffset.RotateVector(FVector(AttachChar->VRRootReference->VRCapsuleOffset.X, AttachChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+						}
 					}
 				}
 			}
@@ -7244,8 +7332,15 @@ void UGripMotionControllerComponent::ApplyTrackingParameters(FVector& OriginalPo
 
 					if (!AttachChar->bRetainRoomscale && IsLocallyControlled())
 					{
-						FRotator StoredCameraRotOffset = UVRExpansionFunctionLibrary::GetHMDPureYaw_I(AttachChar->VRReplicatedCamera->GetRelativeRotation());
-						LastLocationForLateUpdate += StoredCameraRotOffset.RotateVector(FVector(AttachChar->VRRootReference->VRCapsuleOffset.X, AttachChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+						if (AttachChar->VRMovementReference && AttachChar->VRMovementReference->GetReplicatedMovementMode() == EVRConjoinedMovementModes::C_VRMOVE_Seated)
+						{
+
+						}
+						else
+						{
+							FRotator StoredCameraRotOffset = UVRExpansionFunctionLibrary::GetHMDPureYaw_I(AttachChar->VRReplicatedCamera->GetRelativeRotation());
+							LastLocationForLateUpdate += StoredCameraRotOffset.RotateVector(FVector(AttachChar->VRRootReference->VRCapsuleOffset.X, AttachChar->VRRootReference->VRCapsuleOffset.Y, 0.0f));
+						}
 					}
 				}
 			}
@@ -7289,23 +7384,6 @@ void UGripMotionControllerComponent::OnModularFeatureUnregistered(const FName& T
 
 
 //=============================================================================
-bool UGripMotionControllerComponent::GripPollControllerState(FVector& Position, FRotator& Orientation, float WorldToMetersScale)
-{
-	if (IsInGameThread())
-	{
-		bool OutbProvidedLinearVelocity;
-		bool OutbProvidedAngularVelocity;
-		bool OutbProvidedLinearAcceleration;
-		FVector OutLinearVelocity;
-		FVector OutAngularVelocityAsAxisAndLength;
-		FVector OutLinearAcceleration;
-		return GripPollControllerState_GameThread(Position, Orientation, OutbProvidedLinearVelocity, OutLinearVelocity, OutbProvidedAngularVelocity, OutAngularVelocityAsAxisAndLength, OutbProvidedLinearAcceleration, OutLinearAcceleration, WorldToMetersScale);
-	}
-	else
-	{
-		return GripPollControllerState_RenderThread(Position, Orientation, WorldToMetersScale);
-	}
-}
 
 bool UGripMotionControllerComponent::GripPollControllerState_GameThread(FVector& Position, FRotator& Orientation, bool& OutbProvidedLinearVelocity, FVector& OutLinearVelocity, bool& OutbProvidedAngularVelocity, FVector& OutAngularVelocityAsAxisAndLength, bool& OutbProvidedLinearAcceleration, FVector& OutLinearAcceleration, float WorldToMetersScale)
 {
@@ -7822,7 +7900,7 @@ void UGripMotionControllerComponent::Server_NotifyLocalGripAddedOrChanged_Implem
 
 								OnClientAuthGripConflict.Broadcast(newGrip.GrippedObject, ClientAuthConflictResolutionMethod);
 								return;
-							}break;
+							}
 							case EVRClientAuthConflictResolutionMode::VRGRIP_CONFLICT_Last:
 							{				
 								// Deny the old grip, another connection came and gripped it
@@ -7838,7 +7916,7 @@ void UGripMotionControllerComponent::Server_NotifyLocalGripAddedOrChanged_Implem
 								GripPair.HoldingController->Client_NotifyInvalidLocalGrip(newGrip.GrippedObject, GripPair.GripID, true);
 								OnClientAuthGripConflict.Broadcast(newGrip.GrippedObject, ClientAuthConflictResolutionMethod);
 								return;
-							}break;
+							}
 							case EVRClientAuthConflictResolutionMode::VRGRIP_CONFLICT_None:
 							default:
 							{
@@ -7963,7 +8041,17 @@ void UGripMotionControllerComponent::Server_NotifyLocalGripRemoved_Implementatio
 			{
 				if (IsValid(DroppingActor) && TransformAtDrop.IsValid())
 				{
-					DroppingActor->SetActorTransform(TransformAtDrop, false, nullptr, ETeleportType::None);
+					bool bSkipSetTransform = false;
+					if (DroppingActor->GetClass()->ImplementsInterface(UVRGripInterface::StaticClass()))
+					{
+						FBPAdvGripSettings AdvSettings = IVRGripInterface::Execute_AdvancedGripSettings(DroppingActor);
+						bSkipSetTransform = AdvSettings.bDisallowSettingPositionOnClientAuthDrop;
+					}
+
+					if (!bSkipSetTransform)
+					{
+						DroppingActor->SetActorTransform(TransformAtDrop, false, nullptr, ETeleportType::None);
+					}
 				}
 			}
 		}break;
@@ -7973,7 +8061,17 @@ void UGripMotionControllerComponent::Server_NotifyLocalGripRemoved_Implementatio
 			{
 				if (IsValid(DroppingComp) && TransformAtDrop.IsValid())
 				{
-					DroppingComp->SetWorldTransform(TransformAtDrop, false, nullptr, ETeleportType::None);
+					bool bSkipSetTransform = false;
+					if (DroppingComp->GetClass()->ImplementsInterface(UVRGripInterface::StaticClass()))
+					{
+						FBPAdvGripSettings AdvSettings = IVRGripInterface::Execute_AdvancedGripSettings(DroppingComp);
+						bSkipSetTransform = AdvSettings.bDisallowSettingPositionOnClientAuthDrop;
+					}
+
+					if (!bSkipSetTransform)
+					{
+						DroppingComp->SetWorldTransform(TransformAtDrop, false, nullptr, ETeleportType::None);
+					}
 				}
 			}
 		}break;
@@ -8256,7 +8354,7 @@ void FExpandedLateUpdateManager::ProcessGripArrayLateUpdatePrimitives(UGripMotio
 		case EGripLateUpdateSettings::LateUpdatesAlwaysOff:
 		{
 			continue;
-		}break;
+		}
 		case EGripLateUpdateSettings::NotWhenColliding:
 		{
 			if (actor.bColliding && actor.GripCollisionType != EGripCollisionType::SweepWithPhysics && 

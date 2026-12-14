@@ -10,7 +10,11 @@
 #include "Windows/HideWindowsPlatformTypes.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
-#include "Engine/MeshMerging.h"          /* FMaterialProxySettings */
+#include "Engine/MaterialMerging.h"              /* FMaterialProxySettings (UE 5.9: Engine/MeshMerging.h removed) */
+#include "MeshMerge/MeshMergingSettings.h"
+#include "MeshMerge/MeshProxySettings.h"
+#include "MeshMerge/MeshInstancingSettings.h"
+#include "MeshMerge/MeshApproximationSettings.h"          /* FMaterialProxySettings */
 #include "Misc/ScopedSlowTask.h"         /* FScopedSlowTask& parameters */
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"

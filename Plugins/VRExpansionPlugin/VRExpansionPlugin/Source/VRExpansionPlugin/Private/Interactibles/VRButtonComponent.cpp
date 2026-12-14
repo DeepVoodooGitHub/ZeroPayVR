@@ -72,9 +72,12 @@ void UVRButtonComponent::PreReplication(IRepChangedPropertyTracker & ChangedProp
 	// Replicate the levers initial transform if we are replicating movement
 	//DOREPLIFETIME_ACTIVE_OVERRIDE(UVRButtonComponent, InitialRelativeTransform, bReplicateMovement);
 	
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	if (!IRISNetReplication::IsIris(this))
+	{
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	}
 }
 
 void UVRButtonComponent::OnRegister()
@@ -409,12 +412,12 @@ float UVRButtonComponent::GetAxisValue(FVector CheckLocation)
 	switch (ButtonAxis)
 	{
 	case EVRInteractibleAxis::Axis_X:
-		return CheckLocation.X; break;
+		return CheckLocation.X;
 	case EVRInteractibleAxis::Axis_Y:
-		return CheckLocation.Y; break;
+		return CheckLocation.Y;
 	case EVRInteractibleAxis::Axis_Z:
-		return CheckLocation.Z; break;
-	default:return 0.0f; break;
+		return CheckLocation.Z;
+	default:return 0.0f;
 	}
 }
 

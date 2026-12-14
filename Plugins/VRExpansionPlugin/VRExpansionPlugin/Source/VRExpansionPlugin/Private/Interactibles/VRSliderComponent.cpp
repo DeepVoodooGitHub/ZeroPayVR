@@ -46,7 +46,6 @@ UVRSliderComponent::UVRSliderComponent(const FObjectInitializer& ObjectInitializ
 	SliderMomentumFriction = 3.0f;
 	MaxSliderMomentum = 1.0f;
 	FramesToAverage = 3;
-	bExecuteProgressEvent = false;
 
 	InitialInteractorLocation = FVector::ZeroVector;
 	InitialGripLoc = FVector::ZeroVector;
@@ -116,9 +115,12 @@ void UVRSliderComponent::PreReplication(IRepChangedPropertyTracker & ChangedProp
 	// Don't replicate if set to not do it
 	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(UVRSliderComponent, GameplayTags, bRepGameplayTags);
 
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
-	DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	if (!IRISNetReplication::IsIris(this))
+	{
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeLocation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeRotation, bReplicateMovement);
+		DOREPLIFETIME_ACTIVE_OVERRIDE_FAST(USceneComponent, RelativeScale3D, bReplicateMovement);
+	}
 }
 
 void UVRSliderComponent::OnRegister()
@@ -275,7 +277,7 @@ void UVRSliderComponent::TickComponent(float DeltaTime, enum ELevelTick TickType
 			this->SetComponentTickEnabled(false);
 			bReplicateMovement = bOriginalReplicatesMovement;
 		}
-				
+		
 		// Check for the hit point always
 		CheckSliderProgress();
 	}
@@ -432,10 +434,6 @@ void UVRSliderComponent::TickGrip_Implementation(UGripMotionControllerComponent 
 
 	// Check if we should auto drop
 	CheckAutoDrop(GrippingController, GripInformation);
-
-	// ZeroPay - Return slide progress (inverted)
-	ReceiveSliderProgressEvent(1.0f - CurrentSliderProgress);
-	OnSliderProgress.Broadcast(1.0f - CurrentSliderProgress);
 }
 
 bool UVRSliderComponent::CheckAutoDrop(UGripMotionControllerComponent * GrippingController, const FBPActorGripInformation & GripInformation)
@@ -472,7 +470,9 @@ void UVRSliderComponent::CheckSliderProgress()
 	else if ((LastSliderProgressState != CurrentSliderProgress) || bHitEventThreshold)
 	{
 		float ModValue = FMath::Fmod(CurrentSliderProgress, SnapIncrement);
-		if ((!bSliderUsesSnapPoints && (CurrentSliderProgress == 1.0f || CurrentSliderProgress == 0.0f)) ||	(bSliderUsesSnapPoints && SnapIncrement > 0.f && (FMath::IsNearlyEqual(ModValue, 0.0f, 0.001f) || FMath::IsNearlyEqual(ModValue, SnapIncrement, 0.00001f)))	)
+		if ((!bSliderUsesSnapPoints && (CurrentSliderProgress == 1.0f || CurrentSliderProgress == 0.0f)) ||
+			(bSliderUsesSnapPoints && SnapIncrement > 0.f && (FMath::IsNearlyEqual(ModValue, 0.0f, 0.001f) || FMath::IsNearlyEqual(ModValue, SnapIncrement, 0.00001f)))
+			)
 		{
 			// I am working with exacts here because of the clamping, it should actually work with no precision issues
 			// I wanted to ABS(Last-Cur) == 1.0 but it would cause an initial miss on whatever one last was inited to. 
@@ -491,7 +491,7 @@ void UVRSliderComponent::CheckSliderProgress()
 	if (FMath::Abs(LastSliderProgressState - CurrentSliderProgress) >= (bSliderUsesSnapPoints ? FMath::Min(EventThrowThreshold, SnapIncrement / 2.0f) : EventThrowThreshold))
 	{
 		bHitEventThreshold = true;
-	} 
+	}
 }
 
 void UVRSliderComponent::OnGrip_Implementation(UGripMotionControllerComponent * GrippingController, const FBPActorGripInformation & GripInformation) 
@@ -647,7 +647,9 @@ void UVRSliderComponent::GetGripStiffnessAndDamping_Implementation(float &GripSt
 
 FBPAdvGripSettings UVRSliderComponent::AdvancedGripSettings_Implementation()
 {
-	return FBPAdvGripSettings(GripPriority);
+	FBPAdvGripSettings GripSettings(GripPriority);
+	GripSettings.bDisallowSettingPositionOnClientAuthDrop = true;
+	return GripSettings;
 }
 
 float UVRSliderComponent::GripBreakDistance_Implementation()

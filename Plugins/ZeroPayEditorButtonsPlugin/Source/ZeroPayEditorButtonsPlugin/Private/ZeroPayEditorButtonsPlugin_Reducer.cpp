@@ -14,7 +14,8 @@
 #include "IMeshReductionManagerModule.h"
 #include "MeshMergeModule.h"
 #include "MeshMerge/MeshMergingSettings.h"
-#include "Engine/MeshMerging.h"
+#include "Engine/MaterialMerging.h"    /* UE 5.9: Engine/MeshMerging.h removed */
+#include "MeshMerge/MeshProxySettings.h"
 #include "Modules/ModuleManager.h"
 #include "ObjectTools.h"
 #include "PackageTools.h"
@@ -1000,7 +1001,9 @@ bool FZeroPayEditorButtonsPluginModule::MergeComponents_Standard(
 
 	/* Pivot at the merged bounds rather than world origin keeps the actor
 	 * transform meaningful and gives culling something sane to work with. */
-	MergeSettings.bPivotPointAtZero = false;
+	// UE 5.9: bPivotPointAtZero was replaced by PivotType. 'false' (pivot at the first merged component)
+	// maps to EMeshMergePivotType::Automatic, the same mapping the engine applies when upgrading old settings.
+	MergeSettings.PivotType = EMeshMergePivotType::Automatic;
 
 	/* Distance fields are desktop-only cost on a mobile target. */
 	MergeSettings.bAllowDistanceField = false;

@@ -6,6 +6,7 @@
 #endif
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/Paths.h"
+#include "UObject/SavePackage.h"
 
 
 // Sets default values
@@ -52,7 +53,16 @@ void AZeroPay_UGCSupportUtils::CreateAndSaveModDefinitionFile(FString UGCValue, 
 	{
 		const auto file_name = FString::Printf(TEXT("%s%s"), *sFullPath, *FPackageName::GetAssetPackageExtension());
 
-		UPackage::SavePackage(package, nullptr, EObjectFlags::RF_Public | EObjectFlags::RF_Standalone, *file_name);
+		// UE 5.9 removed the deprecated SavePackage(Outer, Base, TopLevelFlags, Filename, ...) overload.
+		// Equivalent FSavePackageArgs, matching that overload's defaults (incl. Error = GError).
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = EObjectFlags::RF_Public | EObjectFlags::RF_Standalone;
+		SaveArgs.SaveFlags = SAVE_None;
+		SaveArgs.bForceByteSwapping = false;
+		SaveArgs.bWarnOfLongFilename = true;
+		SaveArgs.bSlowTask = true;
+		SaveArgs.Error = GError;
+		UPackage::SavePackage(package, nullptr, *file_name, SaveArgs);
 	}
 }
 

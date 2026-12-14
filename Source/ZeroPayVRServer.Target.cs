@@ -12,8 +12,8 @@ public class ZeroPayVRServerTarget: TargetRules   // Change this line as shown p
             ExtraModuleNames.Add("ZeroPayVR");    // Change this line as shown previously
 	        bLegacyPublicIncludePaths = false;
             bUseLoggingInShipping = true;
-            DefaultBuildSettings = BuildSettingsVersion.V5;
-            IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_5;
+            DefaultBuildSettings = BuildSettingsVersion.V8;
+            IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_9;
 
         /*
         * This is our Steam App ID.
@@ -36,5 +36,8 @@ public class ZeroPayVRServerTarget: TargetRules   // Change this line as shown p
             * This is what shows up under the game filter in Steam server browsers.
             */
         GlobalDefinitions.Add("UE_PROJECT_STEAMGAMEDESC=\"ZeroPay VR\"");
+
+        // Keep AI / MCP / agentic editor tooling out of dedicated server builds (see ZeroPayVR.Target.cs).
+        ZeroPayVREditorOnlyTooling.Apply(this);
     }
 }

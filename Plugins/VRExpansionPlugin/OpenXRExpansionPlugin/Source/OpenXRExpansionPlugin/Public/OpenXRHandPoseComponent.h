@@ -5,6 +5,7 @@
 #include "UObject/Object.h"
 #include "Engine/Texture.h"
 #include "Engine/EngineTypes.h"
+#include "Components/ActorComponent.h"
 #include "HeadMountedDisplayTypes.h"
 //#include "Runtime/Launch/Resources/Version.h"
 
@@ -13,6 +14,8 @@
 #include "Engine/DataAsset.h"
 
 #include "OpenXRHandPoseComponent.generated.h"
+
+DECLARE_LOG_CATEGORY_EXTERN(OpenXRExpansionHandTrackingLog, Log, All);
 
 USTRUCT(BlueprintType, Category = "VRExpansionFunctions|OpenXR|HandSkeleton")
 struct OPENXREXPANSIONPLUGIN_API FBPXRSkeletalRepContainer

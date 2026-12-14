@@ -1,2 +1,13 @@
 * text=auto
 *.bat eol=crlf
+
+# Git LFS - selective, path-scoped rules for large third-party SDK binaries only.
+# These paths are currently NOT committed (EOS SDK / Meta SDK licence not yet cleared for repository storage, and the
+# EIK plugin's own .gitignore excludes EIKSDK/Bin|Include|Lib|Tools). The rules ensure that, if they are added later,
+# they go to LFS instead of the normal object store. No existing game asset or history is affected.
+Plugins/EOSIntegrationKit/Source/ThirdParty/EIKSDK/Bin/** filter=lfs diff=lfs merge=lfs -text
+Plugins/EOSIntegrationKit/Source/ThirdParty/EIKSDK/Lib/** filter=lfs diff=lfs merge=lfs -text
+Plugins/EOSIntegrationKit/Source/ThirdParty/EIKSDK/Tools/** filter=lfs diff=lfs merge=lfs -text
+Plugins/MetaXRPlatform/Source/Thirdparty/**/*.dll filter=lfs diff=lfs merge=lfs -text
+Plugins/MetaXRPlatform/Source/Thirdparty/**/*.lib filter=lfs diff=lfs merge=lfs -text
+Plugins/MetaXRPlatform/Source/Thirdparty/**/*.so filter=lfs diff=lfs merge=lfs -text

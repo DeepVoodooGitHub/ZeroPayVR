@@ -2,7 +2,7 @@
 #include "TimerManager.h"
 #include "GameFramework/Actor.h"
 #include "Components/ActorComponent.h"
-#include "Containers/Queue.h"
+#include "Iris/Serialization/NetSerializer.h"
 #include "VRRenderTargetManager.generated.h"
 
 class UVRRenderTargetManager;
@@ -11,7 +11,7 @@ class UCanvas;
 class UTexture2D;
 class UMaterial;
 class APlayerController;
-class FRenderCommandFence;
+struct FVRRenderTargetReadbackRequest;
 enum EPixelFormat : uint8;
 
 
@@ -43,9 +43,6 @@ public:
 	UPROPERTY(Transient)
 		bool bIsZipped;
 
-	//UPROPERTY()
-	//	bool bJPG;
-	//UPROPERTY(Transient)
 	EPixelFormat PixelFormat;
 
 	FBPVRReplicatedTextureStore()
@@ -63,7 +60,6 @@ public:
 		Height = 0;
 		PixelFormat = (EPixelFormat)0;
 		bIsZipped = false;
-		//bJPG = false;
 	}
 
 	void PackData();
@@ -86,19 +82,6 @@ struct TStructOpsTypeTraits< FBPVRReplicatedTextureStore > : public TStructOpsTy
 	};
 };
 
-
-USTRUCT()
-struct FRenderDataStore {
-	GENERATED_BODY()
-
-	TArray<FColor> ColorData;
-	FRenderCommandFence RenderFence;
-	FIntPoint Size2D;
-	EPixelFormat PixelFormat;
-
-	FRenderDataStore() {
-	}
-};
 
 UENUM(BlueprintType)
 enum class ERenderManagerOperationType : uint8
@@ -225,19 +208,13 @@ public:
 		void SendLocalDrawOperations(const TArray<FRenderManagerOperation>& LocalRenderOperationStoreList);
 
 	UFUNCTION(Reliable, Client)
-		void InitTextureSend(int32 Width, int32 Height, int32 TotalDataCount, int32 BlobCount, EPixelFormat PixelFormat, bool bIsZipped/*, bool bIsJPG*/);
+		void InitTextureSend(int32 Width, int32 Height, int32 TotalDataCount, int32 BlobCount, EPixelFormat PixelFormat, bool bIsZipped);
 
 	UFUNCTION(Reliable, Server, WithValidation)
 		void Ack_InitTextureSend(int32 TotalDataCount);
 
 	UFUNCTION(Reliable, Client)
 		void ReceiveTextureBlob(const TArray<uint8>& TextureBlob, int32 LocationInData, int32 BlobCount);
-
-	UFUNCTION(Reliable, Server, WithValidation)
-		void Ack_ReceiveTextureBlob(int32 BlobCount);
-
-	UFUNCTION(Reliable, Client)
-		void ReceiveTexture(const FBPVRReplicatedTextureStore&TextureData);
 
 };
 
@@ -377,11 +354,40 @@ public:
 	// Queues storing the render target image to our buffer
 	void QueueImageStore();
 
+	// Sends the stored (packed) render target snapshot to every client waiting for one
+	void SendStoredImageToDirtyClients();
+
+	// Hands the pending readback to the render thread to be released
+	void ReleasePendingReadback();
+
+	// Set when something has been drawn since the stored snapshot was taken, the snapshot is reused while this is false
+	bool bRenderTargetChangedSinceStore;
+
 	virtual void TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 protected:
-	TQueue<FRenderDataStore *> RenderDataQueue;
+	// The in flight GPU readback of the render target (async staging copy), shared with the render thread
+	TSharedPtr<FVRRenderTargetReadbackRequest, ESPMode::ThreadSafe> PendingReadback;
 
 };
+
+
+USTRUCT()
+struct FBPVRReplicatedTextureStoreSerializerConfig : public FNetSerializerConfig
+{
+	GENERATED_BODY()
+};
+
+USTRUCT()
+struct FRenderManagerOperationSerializerConfig : public FNetSerializerConfig
+{
+	GENERATED_BODY()
+};
+
+namespace UE::Net
+{
+	UE_NET_DECLARE_SERIALIZER(FBPVRReplicatedTextureStoreNetSerializer, VREXPANSIONPLUGIN_API);
+	UE_NET_DECLARE_SERIALIZER(FRenderManagerOperationNetSerializer, VREXPANSIONPLUGIN_API);
+}

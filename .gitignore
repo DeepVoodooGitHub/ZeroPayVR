@@ -18,3 +18,15 @@ saved/
 /Content/ZeroPayMods/UGC6106253
 Design/Meshes/Characters/Insurgent_Mk2_r1.blend
 /Design/Meshes/Characters
+
+# --- UE 5.9 migration checkpoint (2026-12-14) ---
+# Generated Visual Studio solution files (VS 2022 17.14+ .slnx format)
+*.slnx
+# macOS metadata
+.DS_Store
+# Empty stray UBT manifests copied into third-party plugin source trees (real ones live in Binaries/, already ignored)
+/Plugins/EOSIntegrationKit/**/UnrealEditor.modules
+/Plugins/PakLoader/**/UnrealEditor.modules
+# Meta XR Platform plugin: kept out of the repository until the Meta Platform Technologies SDK licence is cleared
+# for repository storage. Restore it from the local backup - see Docs/UE5.9_Migration_ThirdParty.md
+/Plugins/MetaXRPlatform/

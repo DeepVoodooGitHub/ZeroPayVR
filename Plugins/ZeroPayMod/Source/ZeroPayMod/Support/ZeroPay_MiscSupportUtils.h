@@ -69,6 +69,10 @@ enum FDebugConsoleLevel
 	Warn,
 	Error
 };
+// UE 5.9: the primary StaticEnum<T>() template is deleted and UHT only forward-declares the specialization for
+// enum classes / sized enums. Declare the specialization UHT already defines in the .gen.cpp so that
+// UEnum::GetValueAsString<FDebugConsoleLevel>() keeps working without changing this Blueprint-exposed enum.
+template<> ZEROPAYMOD_NON_ATTRIBUTED_API UEnum* StaticEnum<FDebugConsoleLevel>();
 
 UENUM(BlueprintType)
 enum class EZeroPay_NetControllerStatus : uint8
@@ -611,7 +615,8 @@ public:
 	static bool ZP_DoesLevelExistInRuntime(const FString& PackageName)
 	{
 		FString DummyFilename;
-		return FPackageName::DoesPackageExist(PackageName, nullptr, &DummyFilename);
+		// UE 5.9 removed the deprecated (Name, const FGuid* /*ignored*/, FString* OutFilename) overload; same semantics:
+		return FPackageName::DoesPackageExist(PackageName, &DummyFilename);
 	}
 
 	// Returns all levels that ZeroPayVR expects to be loaded by the world.

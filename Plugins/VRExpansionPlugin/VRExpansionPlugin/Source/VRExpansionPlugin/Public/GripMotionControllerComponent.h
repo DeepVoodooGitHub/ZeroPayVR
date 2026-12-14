@@ -622,7 +622,7 @@ public:
 			// Tick will keep checking from here on out locally
 			if (!Grip.ValueCache.bWasInitiallyRepped)
 			{
-				//UE_LOG(LogVRMotionController, Warning, TEXT("Replicated grip Notify grip failed, was grip called before the object was replicated to the client?"));
+				//UE_LOGF(LogVRMotionController, Warning, TEXT("Replicated grip Notify grip failed, was grip called before the object was replicated to the client?"));
 				return false;
 			}
 
@@ -1207,6 +1207,18 @@ public:
 			float NewStiffness, float NewDamping, bool bAlsoSetAngularValues = false, float OptionalAngularStiffness = 0.0f, float OptionalAngularDamping = 0.0f
 		);
 
+		// Set the grips advanced settings, may need to recreate grip locally if altering something important (non owning clients will always re-create the grip)
+		// Can check HasGripAuthority to decide if callable locally
+		UFUNCTION(BlueprintCallable, Category = "GripMotionController", meta = (ExpandEnumAsExecs = "Result"))
+		void SetGripAdvancedGripSettings(
+			const FBPActorGripInformation& Grip,
+			EBPVRResultSwitch& Result,
+			uint8 GripPriority = 0,
+			bool bSetOwnerOnGrip = true,
+			bool bDisallowLerping = false,
+			bool bDisallowSettingPositionOnClientAuthDrop = false
+		);
+
 	// Used to convert an offset transform to grip relative, useful for storing an initial offset and then lerping back to 0 without re-calculating every tick
 	UFUNCTION(BlueprintPure, Category = "GripMotionController", meta = (DisplayName = "CreateGripRelativeAdditionTransform"))
 		FTransform CreateGripRelativeAdditionTransform_BP(
@@ -1423,7 +1435,6 @@ public:
 		bool GetGripDistance_BP(UPARAM(ref)FBPActorGripInformation &Grip, FVector ExpectedLocation, float & CurrentDistance);
 
 	/** If true, the Position and Orientation args will contain the most recent controller state */
-	virtual bool GripPollControllerState(FVector& Position, FRotator& Orientation, float WorldToMetersScale);
 	bool GripPollControllerState_GameThread(FVector& Position, FRotator& Orientation, bool& OutbProvidedLinearVelocity, FVector& OutLinearVelocity, bool& OutbProvidedAngularVelocity, FVector& OutAngularVelocityAsAxisAndLength, bool& OutbProvidedLinearAcceleration, FVector& OutLinearAcceleration, float WorldToMetersScale);
 	bool GripPollControllerState_RenderThread(FVector& Position, FRotator& Orientation, float WorldToMetersScale);
 
@@ -1467,7 +1478,7 @@ private:
 	public:
 		FGripViewExtension(const FAutoRegister& AutoRegister, UGripMotionControllerComponent* InMotionControllerComponent);
 
-		virtual ~FGripViewExtension() {}
+		virtual ~FGripViewExtension() = default;
 
 		/** ISceneViewExtension interface */
 		virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}

@@ -277,7 +277,7 @@ bool UZeroPay_ImageLoader::IsLogoInCache(int64 LogoID, float& OutAgeDays, FStrin
 		SavedDir,
 		TEXT("Cache"),
 		TEXT("ModLogos"),
-		FString::Printf(TEXT("%d.png"), LogoID)
+		FString::Printf(TEXT("%lld.png"), LogoID) // LogoID is int64 (UE 5.9 validates format arguments)
 	);
 
 	// Check file exists

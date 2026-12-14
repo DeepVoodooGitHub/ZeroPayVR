@@ -5,7 +5,11 @@
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 #include "Misc/Optional.h"
-#include "ThirdParty/Steamworks/Steamv146/sdk/public/steam/steam_api.h"
+// Use the Steamworks SDK version selected by the engine's Steamworks module (UE 5.9: SDK 1.64),
+// rather than a hard-coded Steamv146 header path that no longer matches the linked library.
+THIRD_PARTY_INCLUDES_START
+#include "steam/steam_api.h"
+THIRD_PARTY_INCLUDES_END
 #include "ZeroPayMod_DefinitionDataAsset.h"
 
 #define DEFAULT_FONT(...) FCoreStyle::GetDefaultFontStyle(__VA_ARGS__)
