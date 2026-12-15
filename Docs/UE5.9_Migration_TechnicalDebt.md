@@ -183,3 +183,79 @@ Warnings are reported, not suppressed. None of them affects runtime behaviour in
   No migration to Mover was made.
 * **Iris:** It is compiled in (VRE `SetupIrisSupport`) but not enabled. `net.Iris.UseIrisReplication` is not set
   anywhere.
+
+---
+
+## Runtime validation checkpoint (2026-12-15)
+
+Desktop, PCVR, TDM listen-server and dedicated-server PIE testing passed. The two crashes found during runtime
+validation have not recurred since their repairs.
+
+### Fixes applied during runtime validation
+
+| Fix | Where | Notes |
+|---|---|---|
+| Meta Windows telemetry crash | `Plugins/MetaXRPlatform` (outside Git) | Windows-only early-out in `OVRPlatformEngineTelemetry.cpp`. Restore and re-apply steps are in `UE5.9_Migration_ThirdParty.md`. |
+| Bullets colliding with each other | `BP_ZP_Bullet_Base_r1` | `CollisionSphere` and `BuzzingSphere` now **ignore** the `Bullet` (GameTraceChannel6) and `BulletTrace` channels. The graph's function calls are unchanged. |
+| Bot re-entrant unpossess crash (`AAIController::OnUnPossess`, AIController.cpp:570) | `BP_ZP_PlayerBot_AIController.OnPlayerBotDeathEvent` | `OnBotDeath` is broadcast only if `GetControlledPawn() == None` **and** `NOT IsActorBeingDestroyed()`. PIE teardown, `RemoveBot` and controller destruction no longer trigger `SpawnBot`/`Possess` while `UnPossess` is still running. Backup: `I:\GameDev\Backups\ZeroPayVR_BotDeathGuard_2026-12-15\`. |
+| Quest supported devices | `Config/DefaultEngine.ini`, `com.oculus.supportedDevices` | `quest|quest2|questpro|quest3` → `quest2|questpro|quest3|quest3s`. This drops Quest 1, which current Meta OS/SDK no longer support, and adds Quest 3S. |
+
+### OpenXR `SupportedTargetPlatforms` in `ZeroPayVR.uproject`
+
+* **What changed:** When the UE 5.9 editor opened the project (2026-12-15 10:26), it removed
+  `"SupportedTargetPlatforms": ["Win64","Linux","Android"]` from the `OpenXR` and `OpenXRHandTracking` plugin
+  references.
+* **Why:** In UE 5.5, `OpenXR.uplugin` and `OpenXRHandTracking.uplugin` declared exactly those three platforms.
+  The UE 5.9 descriptors declare no platform list at plugin or module level, so they are supported everywhere,
+  and the editor rewrites project references to match.
+* **Effect:** `FPluginReferenceDescriptor::IsSupportedTargetPlatform` and UBT's `IsSupportedTargetPlatform`
+  treat an empty list as "all platforms".
+  * Win64, Linux (including the dedicated server) and Android are enabled before and after, so their packaged
+    output does not change.
+  * The only difference is that OpenXR is also enabled for platforms ZeroPayVR does not ship (Mac, iOS and others).
+  * Keeping the old list would not break anything either. UBT only errors when the *plugin* descriptor excludes
+    the target platform (`UEBuildTarget.cs`, "mismatched 'SupportedTargetPlatforms'"), and it does not.
+* **Recommendation:** Accept the editor's version. If it is reverted, the editor will remove the lists again on
+  the next project load.
+* `OculusPlatform` stays `Win64` + `Android` only. Its modules carry `PlatformAllowList` `Win64`/`Android`, so the
+  Linux server excludes it.
+
+### Deferred issues (recorded, deliberately NOT repaired)
+
+1. **Dead TDM players occasionally do not respawn.**
+   * Reported intermittently during TDM PIE testing; no reliable reproduction yet.
+   * Suspects:
+     * the human player's death → respawn chain in `BP_TDM_GameMode` and `BP_ZP_VRCharacter_r1`;
+     * timer or `DoOnce` state surviving a death;
+     * a respawn request issued before the old pawn is fully unpossessed.
+   * The bot guard does **not** touch player respawning.
+   * Next step: capture server and client logs around a failed respawn (controller, pawn, possession state,
+     game-mode respawn calls) before changing anything.
+2. **Bullet spawn collision warnings.**
+   * Both spawn sites in `BP_ZP_GunBase_r1` (`PerformHitLogic_SERVER`, `VisualiseFiredBullet`) use
+     `AdjustIfPossibleButDontSpawnIfColliding`. Bullets spawned inside or against the muzzle, hand or pawn
+     geometry are rejected, with a "SpawnActor failed because of collision at the spawn location" warning.
+   * First seen after the bullet asset was resaved in UE 5.9; not proven to be caused by the migration.
+   * Options:
+     * spawn with `AlwaysSpawn`, which the bullet CDO already defaults to, and rely on the bullet's own
+       ignore rules;
+     * move the spawn point;
+     * ignore the owner pawn in the bullet's collision.
+3. **Quest 3 wired USB Link performance.**
+   * Reported as poor performance over a wired Link cable during PCVR testing. Not yet measured or compared with Air Link.
+   * Investigate with `stat unit`/`stat gpu` and Meta Link encode settings (resolution, bitrate, ASW) before
+     changing any project rendering settings. Rendering settings must not be changed without approval.
+4. **PIE startup delay of about 4–5 s.**
+   * PIE takes about 4–5 seconds to start (reported during runtime validation; not measured against UE 5.5).
+   * Probable contributors:
+     * the `AllToolsets` editor plugins;
+     * EOS platform initialisation per PIE instance;
+     * Blueprint and Niagara first-use compilation.
+   * Profile with `-trace=cpu` / Unreal Insights on a PIE start before acting.
+5. **Outstanding EIK technical debt.** Items 1–6 above are all still open, notably:
+   * P1 #1 — voice-chat routing on the RTC audio thread;
+   * P1 #2 — async node lifetime and delegate bindings;
+   * P2 #3 — unsafe `*_Release` functions;
+   * P2 #4 — small leaks.
+
+   Packaged multiplayer and voice tests on Quest and the Linux server are the first real exposure of P1 #1.

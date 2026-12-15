@@ -51,6 +51,40 @@ robocopy "$bk\Plugins\MetaXRPlatform" "$pr\Plugins\MetaXRPlatform" /E /XC /XN /X
 
 `/XC /XN /XO` means files already present in the clone are never overwritten.
 
+**Required follow-up for MetaXRPlatform: the telemetry crash workaround.** The PostFix backup above holds Meta's
+original 1.210.0 files. **Restoring only that backup brings back a fatal crash** on the first PIE or game start on
+Windows: an access violation inside `EngineTelemetry.dll`, called from `UOvrPlatformSubsystem::Initialize`.
+
+* **Cause:** the plugin's telemetry wrapper passes 12 arguments to `engineTelemetry_SendUnifiedEvent`, but
+  `EngineTelemetry.dll` 210.0.0.2.541 reads at least 15. The evidence is in `Saved/CrashEvidence_2026-12-15/`.
+* **Fix:** ZeroPay applies a small Windows-only compatibility patch to one Meta source file,
+  `Plugins/MetaXRPlatform/Source/Thirdparty/EngineTelemetry/Private/OVRPlatformEngineTelemetry.cpp`.
+  * `SendUnifiedEvent` returns false without calling the DLL, and logs one warning per process.
+  * Meta developer telemetry is the only thing lost. Platform SDK init, login, entitlement and user APIs are
+    unaffected.
+  * Android is unchanged, because that path was already a no-op.
+  * The DLL itself is not modified.
+* **Patch and backups:** `I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_TelemetryWorkaround_2026-12-15\`
+  contains:
+  * the patch;
+  * `original/` and `modified/` copies;
+  * SHA-256 manifests;
+  * a README.
+
+After restoring MetaXRPlatform, apply the patch from the repository root, then rebuild the editor target:
+
+```powershell
+$wk = 'I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_TelemetryWorkaround_2026-12-15'
+git apply --unsafe-paths "$wk\ZeroPay_OVRTelemetry_Workaround.patch"
+```
+
+To check it worked, the patched file should match `manifest_modified.sha256`. The editor log should show
+"ZeroPay workaround: engineTelemetry_SendUnifiedEvent is disabled" once, when PIE starts.
+
+**To remove the workaround:** install a Meta release whose wrapper and DLL match, then delete the block marked
+`ZEROPAY COMPATIBILITY WORKAROUND`. Alternatively, build with `ZEROPAY_DISABLE_OVR_UNIFIED_TELEMETRY=0`.
+The same patch must be re-applied after any reinstall of MetaXRPlatform 1.210.0 from Fab or Meta.
+
 To verify the restore, compare hashes against the `manifest_EOSIntegrationKit.sha256` and
 `manifest_MetaXRPlatform.sha256` files in the backup. `sha256sum -c` from Git Bash works for this, run inside
 each plugin folder.
