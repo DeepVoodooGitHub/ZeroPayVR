@@ -46,6 +46,7 @@ UVRSliderComponent::UVRSliderComponent(const FObjectInitializer& ObjectInitializ
 	SliderMomentumFriction = 3.0f;
 	MaxSliderMomentum = 1.0f;
 	FramesToAverage = 3;
+	bExecuteProgressEvent = false; // ZeroPay (local VRE modification, restored for UE 5.9)
 
 	InitialInteractorLocation = FVector::ZeroVector;
 	InitialGripLoc = FVector::ZeroVector;
@@ -434,6 +435,10 @@ void UVRSliderComponent::TickGrip_Implementation(UGripMotionControllerComponent 
 
 	// Check if we should auto drop
 	CheckAutoDrop(GrippingController, GripInformation);
+
+	// ZeroPay (local VRE modification, restored for UE 5.9) - Return slide progress (inverted)
+	ReceiveSliderProgressEvent(1.0f - CurrentSliderProgress);
+	OnSliderProgress.Broadcast(1.0f - CurrentSliderProgress);
 }
 
 bool UVRSliderComponent::CheckAutoDrop(UGripMotionControllerComponent * GrippingController, const FBPActorGripInformation & GripInformation)

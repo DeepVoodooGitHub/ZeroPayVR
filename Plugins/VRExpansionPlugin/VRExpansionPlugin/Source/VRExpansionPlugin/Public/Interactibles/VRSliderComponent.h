@@ -34,6 +34,8 @@ enum class EVRInteractibleSliderDropBehavior : uint8
 
 /** Delegate for notification when the slider state changes. */
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FVRSliderHitPointSignature, float, SliderProgressPoint);
+// ZeroPay (local VRE modification, restored for UE 5.9) - continuous slider progress while gripped
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FVRSliderOnProgressSignature, float, SliderProgressPoint);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FVRSliderFinishedLerpingSignature, float, FinalProgress);
 
 /**
@@ -63,6 +65,18 @@ public:
 	UFUNCTION(BlueprintImplementableEvent, meta = (DisplayName = "Slider Finished Lerping"))
 		void ReceiveSliderFinishedLerping(float FinalProgress);
 
+	// ZeroPay (local VRE modification, restored for UE 5.9) - BEGIN
+	UPROPERTY(BlueprintAssignable, Category = "VRSliderComponent")
+		FVRSliderOnProgressSignature OnSliderProgress ;
+
+	UFUNCTION(BlueprintImplementableEvent, meta = (DisplayName = "Slider Progress"))
+		void ReceiveSliderProgressEvent(float CurrentProgress);
+
+	// Disable the slider; used in weapons that want to reimplement the slider (bolt action for example)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VRSliderComponent")
+		bool bDisableSliderAndChildren ;
+	// ZeroPay - END
+
 	// If true then this slider will only update in its tick event instead of normally using the controllers update event
 	// Keep in mind that you then must adjust the tick group in order to make sure it happens after the gripping controller
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VRSliderComponent")
@@ -79,6 +93,11 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VRSliderComponent")
 		EVRInteractibleSliderDropBehavior SliderBehaviorWhenReleased;
+
+	// ZeroPay (local VRE modification, restored for UE 5.9)
+	// If true, any held movement results in the OnProgressEvent callback
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VRSliderComponent")
+		bool bExecuteProgressEvent ;
 
 	// Number of frames to average momentum across for the release momentum (avoids quick waggles)
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VRSliderComponent|Momentum Settings", meta = (ClampMin = "0", ClampMax = "12", UIMin = "0", UIMax = "12"))
