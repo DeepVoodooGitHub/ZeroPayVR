@@ -9,6 +9,67 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
+// ZeroPay diagnostics (UE 5.9 migration, 2026-12-15): log why a mod.io request failed. Logging only, behaviour unchanged.
+// Never logs the URL (it carries the API key or a download hash), headers or the raw body: only IDs parsed from the
+// URL path, transport result, HTTP status, byte count and the mod.io error code/error_ref/message fields.
+namespace ZeroPayModioDiagnostics
+{
+    static int64 ExtractPathId(const FString& URL, const TCHAR* Segment)
+    {
+        const int32 Index = URL.Find(Segment, ESearchCase::IgnoreCase);
+        if (Index == INDEX_NONE)
+            return 0;
+        int64 Value = 0;
+        for (int32 i = Index + FCString::Strlen(Segment); i < URL.Len() && FChar::IsDigit(URL[i]); ++i)
+            Value = Value * 10 + (URL[i] - TEXT('0'));
+        return Value;
+    }
+
+    static void LogRequestFailure(const TCHAR* Context, FHttpRequestPtr Request, FHttpResponsePtr Response, bool bConnectedSuccessfully)
+    {
+        const FString URL = Request.IsValid() ? Request->GetURL() : FString();
+        const int64 ModID = ExtractPathId(URL, TEXT("/mods/"));
+        const int64 FileID = ExtractPathId(URL, TEXT("/files/"));
+        const TCHAR* FailureReason = Request.IsValid() ? LexToString(Request->GetFailureReason()) : TEXT("NoRequest");
+
+        int32 StatusCode = 0;
+        int64 ReceivedBytes = 0;
+        FString ContentType;
+        FString ModioError = TEXT("none");
+        if (Response.IsValid())
+        {
+            StatusCode = Response->GetResponseCode();
+            ReceivedBytes = Response->GetContent().Num();
+            ContentType = Response->GetContentType().Left(64);
+
+            // Only attempt to parse small JSON error bodies (mod.io errors are < 1 KB)
+            if (ReceivedBytes > 0 && ReceivedBytes < 4096 && ContentType.Contains(TEXT("json")))
+            {
+                TSharedPtr<FJsonObject> Json;
+                const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Response->GetContentAsString());
+                const TSharedPtr<FJsonObject>* ErrorObject = nullptr;
+                if (FJsonSerializer::Deserialize(Reader, Json) && Json.IsValid() && Json->TryGetObjectField(TEXT("error"), ErrorObject))
+                {
+                    int32 Code = 0, ErrorRef = 0;
+                    FString Message;
+                    (*ErrorObject)->TryGetNumberField(TEXT("code"), Code);
+                    (*ErrorObject)->TryGetNumberField(TEXT("error_ref"), ErrorRef);
+                    (*ErrorObject)->TryGetStringField(TEXT("message"), Message);
+                    // Drop anything after a URL so no link (and its query) is logged, and bound the length
+                    const int32 UrlStart = Message.Find(TEXT("http"), ESearchCase::IgnoreCase);
+                    if (UrlStart != INDEX_NONE)
+                        Message = Message.Left(UrlStart) + TEXT("<url removed>");
+                    ModioError = FString::Printf(TEXT("code=%d error_ref=%d message=\"%s\""), Code, ErrorRef, *Message.Left(160));
+                }
+            }
+        }
+
+        UE_LOG(LogTemp, Error, TEXT("[ZeroPay mod.io] %s failed: mod=%lld file=%lld transport=%s failure_reason=%s http_status=%d content_type=%s received_bytes=%lld modio_error={%s}"),
+            Context, ModID, FileID, bConnectedSuccessfully ? TEXT("ok") : TEXT("failed"), FailureReason, StatusCode,
+            ContentType.IsEmpty() ? TEXT("-") : *ContentType, ReceivedBytes, *ModioError);
+    }
+}
+
 /*******************************************************************************************************************************/
 /*                                    >>> GetFiles - Pulls the .PAK file information for a mod <<<                             */
 /*******************************************************************************************************************************/
@@ -39,6 +100,9 @@ void UZeroPayModAsync_GetModioFile::StartModioGetFilesRequest(int64 ModID, FModi
             if (!IsValid(this))
                 return;
 #endif
+
+            if (!bSuccess || !Res.IsValid() || !EHttpResponseCodes::IsOk(Res->GetResponseCode()))
+                ZeroPayModioDiagnostics::LogRequestFailure(TEXT("GetModioFiles"), Req, Res, bSuccess); // ZeroPay diagnostics only
 
             if (bSuccess && Res.IsValid())
             {
@@ -189,6 +253,9 @@ void UZeroPayModAsync_GetModioModInfo::StartModioGetModInfoRequest(int64 ModID)
             if (!IsValid(this))
                 return;
 #endif
+
+            if (!bSuccess || !Res.IsValid() || !EHttpResponseCodes::IsOk(Res->GetResponseCode()))
+                ZeroPayModioDiagnostics::LogRequestFailure(TEXT("GetModioModInfo"), Req, Res, bSuccess); // ZeroPay diagnostics only
 
             if (bSuccess && Res.IsValid())
             {
@@ -388,6 +455,7 @@ void UZeroPayMod_AsyncHttpDownload::StartDownload(FString URL)
             else
             {
                 UE_LOG(LogTemp, Error, TEXT("Download failed."));
+                ZeroPayModioDiagnostics::LogRequestFailure(TEXT("DownloadFile"), Request, Response, bWasSuccessful); // ZeroPay diagnostics only
             }
 
             HandleResponse(bSuccess);
