@@ -1,5 +1,6 @@
 * text=auto
 *.bat eol=crlf
+*.sh eol=lf
 
 # Git LFS - selective, path-scoped rules for large third-party SDK binaries only.
 # These paths are currently NOT committed (EOS SDK / Meta SDK licence not yet cleared for repository storage, and the
