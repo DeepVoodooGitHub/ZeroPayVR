@@ -1,0 +1,135 @@
+# ZeroPayVR – UE 5.9 toolchains, packaging scripts and migration status
+
+This is the reference for reproducing the validated UE 5.9 builds. Permanent rules are in
+`UE5.9_Migration_ProjectRules.md`, third-party restoration in `UE5.9_Migration_ThirdParty.md`, and open issues in
+`UE5.9_Migration_TechnicalDebt.md`.
+
+## 1. Migration status (2026-12-16)
+
+The UE 5.5.4 → UE 5.9 migration is complete and validated on every shipping platform. The final packages (rebuilt
+2026-12-16 evening with the restored plugin customisations) passed runtime regression testing; see §6.
+
+| Platform | Build | Runtime validation |
+|---|---|---|
+| Windows desktop and PCVR (Win64, Development) | Passed: UAT exit 0, 0 cook errors (2026-12-15) | Passed: Steam auth, gameplay, mod.io subscribe/download |
+| Linux dedicated server (`ZeroPayVRServer`, Development) | Passed: UAT exit 0, 0 cook errors (2026-12-16) | Passed: runs on the Ubuntu VM; Windows and Quest clients connect |
+| Native Quest 3 (Android ARM64, ASTC, Development) | Passed: UAT exit 0, 0 cook errors (2026-12-16) | Passed: Meta entitlement → EOS login, Linux server join, Quest microphone heard on Windows |
+
+The detailed results table is in `UE5.9_Migration_TechnicalDebt.md` ("UE 5.9 runtime validation results").
+
+## 2. Required toolchains
+
+| Component | Version / location | Used for |
+|---|---|---|
+| Unreal Engine | 5.9.0 source build at `X:\UE5.9` | All |
+| Visual Studio | 2022 Community, MSVC 14.44 (14.38 also installed), Windows SDK 10.0.26100 | Win64, editor, tools |
+| Linux cross toolchain | `v26_clang-20.1.8-rockylinux8` at `X:\UnrealToolchains\v26_clang-20.1.8-rockylinux8` (`LINUX_MULTIARCH_ROOT`) | Linux server |
+| Android NDK | r27c (`27.2.12479018`; UE 5.9 accepts r27c–r29), `NDKROOT` | Quest |
+| Android SDK | `C:\Users\james\AppData\Local\Android\Sdk` (`ANDROID_HOME`), platform/build-tools 36 (`compileSdk` 36) | Quest |
+| Java | JDK 21 at `X:\UnrealToolchains\Java21` (`JAVA_HOME`) | Quest (Gradle) |
+| Gradle | 8.13 wrapper bundled with UE 5.9 | Quest |
+
+Verify the Android SDK with `X:\UE5.9\Engine\Build\BatchFiles\RunUAT.bat Turnkey -command=VerifySdk -platform=Android
+-UpdateIfNeeded=false`. Allow at least 40 GB free on `X:` and `I:` for a full build.
+
+## 3. Packaging scripts (project root)
+
+All scripts build, cook, stage, pak and archive only. None of them deploys, installs or uninstalls anything.
+
+| Script | Target | Output | Notes |
+|---|---|---|---|
+| `WindowsCookInConsole.bat` | `ZeroPayVR`, Win64, Development | `I:\GameDev\Builds\Win64_Dev_UE59` | Close Unreal Editor first. |
+| `LinuxServerCookInConsole.bat` | `ZeroPayVRServer`, Linux, Development | `I:\GameDev\Builds\LinuxServer_Dev_UE59` (staging) | Does not touch the live deployment. |
+| `DeployLinuxServer.sh` (Git Bash) | – | `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer` (= `/media/sf_LinuxServer`) | Manual, asks for confirmation that the server is stopped; backs up the deployment; keeps `ServerSample.json` (both copies), `ZeroPayVR/Saved/Config` and downloaded mods (`ZeroPayVR/Saved/Mods`). Use `--drop-mods` after an engine upgrade or mod-format change. |
+| `Quest3CookInConsole.bat` | `ZeroPayVR`, Android ARM64, ASTC, Development | `I:\GameDev\Builds\Android_ASTC_Dev_UE59\ZeroPayVR-arm64.apk` | Includes the mandatory Quest game-instance cook root (below). |
+
+The exact validated commands (all with `-ScriptsForProject=<uproject> -project=<uproject>`):
+
+```
+Win64 : BuildCookRun -target=ZeroPayVR -platform=Win64 -clientconfig=Development
+        -build -cook -stage -package -pak -compressed -prereqs -CrashReporter
+        -archive -archivedirectory=I:\GameDev\Builds\Win64_Dev_UE59 -unattended -utf8output -nop4
+Linux : BuildCookRun -target=ZeroPayVRServer -server -noclient -serverplatform=Linux -serverconfig=Development
+        -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter
+        -archive -archivedirectory=I:\GameDev\Builds\LinuxServer_Dev_UE59 -unattended -utf8output -nop4
+Quest : BuildCookRun -target=ZeroPayVR -platform=Android -cookflavor=ASTC -clientconfig=Development
+        -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter
+        -AdditionalCookerOptions=-PACKAGE=/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1
+        -archive -archivedirectory=I:\GameDev\Builds\Android_ASTC_Dev_UE59 -unattended -utf8output -nop4
+```
+
+Typical durations: first Android run 43 min (26 min compile); first Linux run similar; reruns with an up-to-date
+build and a warm DDC take 2–5 min. UE 5.9 without ZenStore always performs a FULL cook (deletes and recooks the
+platform's cooked output).
+
+### 3.1 Quest-specific rules
+
+* **The `-PACKAGE=…BP_ZP_GameInstance_OVR_r1` cook root is mandatory.** `BP_ZP_GameInstance_r1` loads it by soft
+  class path, so the cooker never discovers it, and without it Meta → EOS login breaks silently (the cook still
+  reports 0 errors). Config-based alternatives do not work in UE 5.9: `Config/Android/DefaultGame.ini` is not a
+  config layer and uses a non-existent key, and a platform-layer `DirectoriesToAlwaysCook` is ignored because the
+  cooker reads the host's packaging settings. Never add this asset to Windows or Linux builds.
+* **Install manually as an update:** `adb install -r "I:\GameDev\Builds\Android_ASTC_Dev_UE59\ZeroPayVR-arm64.apk"`.
+  **Never run the UAT-generated `Install_ZeroPayVR-arm64.bat`/`Uninstall_…bat`**: they uninstall the app and delete
+  `/sdcard/UnrealGame/ZeroPayVR` (saves, settings, downloaded mods).
+* Identity and signing come from `Config/DefaultEngine.ini` and are unchanged: `com.GingerNinja.ZeroPayVR`,
+  versionCode 7 (`StoreVersion`), supported devices `quest2|questpro|quest3|quest3s`, ARM64 only,
+  `bPackageDataInsideApk=True` (no separate OBB). Development builds are signed with the Android debug certificate,
+  the same as the UE 5.5 Quest builds, so they update in place.
+* UE 5.9 raises `minSdkVersion` from 25 to 32 automatically (NDK API level). `targetSdkVersion` stays 32.
+
+### 3.2 What every base-game and server package must preserve
+
+* Pak-only format (`-pak -compressed`), never loose files.
+* `DirectoriesToNeverCook`: `/Game/NEW`, `/Game/ZeroPayMods`, `/Game/CodZombies` (all descendants). `/ZeroPayMod` and
+  `/ZeroPayModCore` (plugin mounts) cook normally. UGC cooks that the user explicitly requests are exempt.
+* `Config/DefaultPakFileRules.ini` excludes the editor-only ToolsetRegistry manifest seed; no AI/MCP plugin is
+  enabled for packaged targets.
+* `CookContentMissingSeverity=Error`. Never use `-skipcook` or lower severity to get past a cook error.
+* Cook metadata for the UGC pipeline: `Saved/Cooked/<Platform>/ZeroPayVR/Metadata/` (`DevelopmentAssetRegistry.bin`
+  etc.) is regenerated by each cook. Copies from the validated builds are in
+  `Saved/PackagingDiagnostics_*/CookMetadata/` (without `Crypto.json`, which must never be shared).
+
+### 3.3 Verifying a package (do this every time)
+
+List the pak with `X:\UE5.9\Engine\Binaries\Win64\UnrealPak.exe <pak> -List -cryptokeys=<Saved/Cooked/.../Metadata/Crypto.json>`
+and check: 0 entries under `Content/NEW/`, `Content/ZeroPayMods/`, `Content/CodZombies/`, 0 `ToolsetRegistry`
+entries; the four maps are present; on Quest, `ZeroPayMod/Content/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1`
+is present. Logs and listings from the validated builds are in `Saved/PackagingDiagnostics_*`.
+
+## 4. Engine-adjacent customisations that must survive upgrades
+
+* **VRExpansionPlugin** – ZeroPay `VRSliderComponent` progress events (`// ZeroPay`); see ProjectRules §2.
+* **MetaXRPlatform telemetry workaround** – `OVRPlatformEngineTelemetry.cpp` is patched, gated by
+  `PLATFORM_WINDOWS && ZEROPAY_DISABLE_OVR_UNIFIED_TELEMETRY`, to stop a fatal crash in Meta's unified telemetry on
+  Windows. Android is unaffected. The plugin is not in git; the patch and both file versions are in
+  `I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_TelemetryWorkaround_2026-12-15\`. See ThirdParty doc.
+* **MetaXRPlatform: no Meta Platform subsystem on Windows** (`ZEROPAY_DISABLE_OVR_SUBSYSTEM_ON_WINDOWS`), restored
+  from UE 5.5 on 2026-12-16; Quest only uses Meta Platform. Not in git: backup and patch in the ThirdParty doc.
+* **EIK crash guards** (voice channel callbacks, `GetUserUniqueID`, `FindSessionByID`), restored from UE 5.5.
+* All engine and plugin customisations: `UnrealEngine_Customisations.md`.
+* **EOS SDK binaries** (EIK) – not in git; restore from backup (ThirdParty doc).
+* VR movement stays on the existing VRE character movement; replication stays non-Iris. Rendering: mobile forward,
+  Vulkan, MSAA ×4, multiview, ASTC on Quest; no Substrate, Nanite, Lumen or VSM.
+
+## 5. Known limitations
+
+* **UGC content cooked with UE 5.5 does not load in UE 5.9 builds.** Every mod (`/Game/ZeroPayMods/UGC*`) must be
+  recooked with UE 5.9 for each platform through the ZeroPay mod pipeline before it is redistributed on mod.io.
+  The previous server's UE 5.5 mods are kept only in the deployment backup.
+* mod.io game 10012 must stay accepted/visible; while it is Hidden, anonymous downloads return 404.
+* `libEOSSDK.so` (EIK's EOS SDK) has 4 KB ELF alignment: fine on Quest, would matter only on Google Play 16 KB-page
+  devices.
+* Open gameplay, performance and networking issues are listed in `UE5.9_Migration_TechnicalDebt.md`
+  ("Deferred issues" and the EIK sections).
+
+## 6. Package history
+
+| Date | Packages | Notes |
+|---|---|---|
+| 2026-12-15/16 | First validated set, preserved as `I:\GameDev\Builds\*_validated_2026-12-16` | Runtime-tested on all platforms. **The Windows package (built 2026-12-15 14:50) predates the mod.io diagnostic logging** (`[ZeroPay mod.io] … failed`, added 16:22); the Linux server and Quest packages contain it. |
+| 2026-12-16 (evening) | `Win64_Dev_UE59`, `LinuxServer_Dev_UE59`, `Android_ASTC_Dev_UE59` | Rebuilt after restoring the UE 5.5 plugin customisations (`UnrealEngine_Customisations.md` P1–P4). UAT exit 0 and 0 cook errors on all three; pak content lists identical to the validated set; all three contain the mod.io diagnostics. **Runtime regression testing passed (reported by the user, 2026-12-16): Windows, Quest 3, Linux dedicated server connectivity and voice.** These are the current reference packages. Diagnostics: `Saved/PackagingDiagnostics_PluginRestore_2026-12-16/`. |
+
+Build note: UBT's adaptive unity build compiles locally modified files on their own. Clang (Linux, Android) then
+reported `-Wunreachable-code-break` errors in `EIK_BlueprintFunctions.cpp` (`GetLoginStatus`) that the unity build had
+hidden. The three unreachable `break;` statements after `return` were removed (no behaviour change).

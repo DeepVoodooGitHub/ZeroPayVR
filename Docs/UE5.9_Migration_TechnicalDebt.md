@@ -252,6 +252,8 @@ validation have not recurred since their repairs.
      * EOS platform initialisation per PIE instance;
      * Blueprint and Niagara first-use compilation.
    * Profile with `-trace=cpu` / Unreal Insights on a PIE start before acting.
+   * 2026-12-16: the UE 5.5 Meta Platform-off-on-Windows customisation was restored (see
+     `UnrealEngine_Customisations.md` P1); its original purpose was this PIE delay. Re-measure before profiling.
 5. **Outstanding EIK technical debt.** Items 1–6 above are all still open, notably:
    * P1 #1 — voice-chat routing on the RTC audio thread;
    * P1 #2 — async node lifetime and delegate bindings;
@@ -259,3 +261,233 @@ validation have not recurred since their repairs.
    * P2 #4 — small leaks.
 
    Packaged multiplayer and voice tests on Quest and the Linux server are the first real exposure of P1 #1.
+6. **A departed player's pawn stays in the world (recorded 2026-12-16; not a migration blocker).**
+   * When a Quest 3 player quits, their pawn remains visible to the other players, possibly until the network
+     connection times out.
+   * Unknown whether Windows desktop and PCVR clients show the same behaviour.
+   * Not investigated or changed yet. Future investigation should cover:
+     * graceful quit (menu quit, closing the app) versus abrupt disconnection (headset sleep, app kill, network
+       loss), and the time until the pawn disappears in each case;
+     * whether the server's `GameMode` `Logout` / `OnLogout` runs, and when;
+     * controller and pawn cleanup: unpossess or destroy on logout, and the VR character's own cleanup;
+     * EOS/EIK session departure (unregister player, leave session) on the client and the server;
+     * network timeout handling: the `ConnectionTimeout` / `InitialConnectTimeout` net driver settings, and whether the
+       Quest client closes its connection cleanly when the app is suspended or quit.
+
+---
+
+## First UE 5.9 Windows Development package (2026-12-15)
+
+* **Output:** `I:\GameDev\Builds\Win64_Dev_UE59` (pak only, as configured: `UsePakFile=True`,
+  `bUseIoStore=False`).
+* **Diagnostics:** `Saved/PackagingDiagnostics_Win64_2026-12-15/`, which holds the logs, the pak listing and
+  the cook metadata, including `DevelopmentAssetRegistry.bin` for the mod pipeline.
+* **Build:** `X:\UE5.9` is a source engine, so the monolithic game target uses a unique build environment
+  (intermediates go under the project's `Intermediate/`). The first build compiles all engine game modules
+  (about 35 min).
+* **Cook result: failed** with 2 identical `Content is missing from cook` errors (`CookContentMissingSeverity=Error`,
+  the engine default in 5.5 and 5.9):
+  * `BP_ZP_GunBase_r1` holds a soft (`StartupSoftObjectPath`) reference to the legacy sound
+    `/Game/NEW/mod/snd/Game_SFX/BoardBreak/wall/stone_break_01`, which is never cooked.
+  * The cook itself completed. The package was produced by re-running UAT with `-skipcook` on that complete
+    cook output.
+  * **Permanent fix (needs approval, Blueprint change):** point `BP_ZP_GunBase_r1` at a non-legacy copy of
+    the sound, for example under `/ZeroPayMod/Audio`. Until then, the sound is absent in packaged builds,
+    exactly as in the UE 5.5 package, and every full cook will exit with code 25.
+* **ToolsetRegistry manifest data in the pak:**
+  * UE 5.9's `ToolsetRegistryEditor` module (loaded by the cook commandlet) adds
+    `/ToolsetRegistry/ToolsetManifestSeed` and 8 generated manifest assets to every cook through
+    `UE::Cook::FDelegates::ModifyCook`.
+  * They are data only. No ToolsetRegistry, MCP or AI toolset module is compiled into the game, and the
+    plugin is in `UBT_TARGET_DISABLED_PLUGINS`, so it is not mounted at runtime.
+  * **Optional cleanup (needs approval):** a `Config/DefaultPakFileRules.ini` rule excluding
+    `.../Engine/Plugins/Experimental/ToolsetRegistry/...`, which needs a re-stage only, or
+    `DirectoriesToNeverCook=/ToolsetRegistry`, which needs a re-cook.
+* **UGC compatibility:** UGC paks cooked with UE 5.5 are not expected to load in a UE 5.9 game (package and
+  engine version change). Recook the mods in `/Game/ZeroPayMods` with UE 5.9 through the mod pipeline before
+  testing mod content such as TDM in the packaged game.
+* **Resolved 2026-12-15 (user decision):** `BP_ZP_GunBase_r1` → function `SetBodySocketMaterial` →
+  `PlaySound2D` (`K2Node_CallFunction_1`, the second Sequence output after the body-socket highlight overlay,
+  `bIsUISound=true`). Its `Sound` pin default was cleared from
+  `/Game/NEW/mod/snd/Game_SFX/BoardBreak/wall/stone_break_01` (CoD: World at War extraction, no redistribution
+  rights) to None. Nothing else in the Blueprint changed. The Blueprint and all 34 derived weapon Blueprints
+  compile cleanly, and only `BP_ZP_GunBase_r1` was saved.
+  Backup: `I:\GameDev\Backups\ZeroPayVR_GunBaseSoundFix_2026-12-15\`.
+* **ToolsetRegistry manifest data:** excluded from paks by `Config/DefaultPakFileRules.ini` (see section 4.1 of
+  the project rules).
+* **Second package (2026-12-15 15:56):**
+  * The full fresh cook succeeded: 6,701 packages, **0 errors**, 70 known warnings. UAT exit code was 0.
+  * The game target was up to date, so nothing was recompiled.
+  * The pak is identical to the first package except that the 18 ToolsetRegistry manifest files are excluded.
+  * Diagnostics: `Saved/PackagingDiagnostics_Win64_2026-12-15_run2/`.
+  * The first package was preserved in `I:\GameDev\Backups\ZeroPayVR_Win64Package_Run1_2026-12-15\`.
+* **Linux dedicated server deployment directory (when authorised):** `I:\GameDev\ZP_Bin_LinuxServer`, which is
+  shared with the Ubuntu VM.
+* **Permanent Linux dedicated server deployment directory:** `I:\GameDev\ZP_Bin_LinuxServer`.
+
+## Packaged-game mod download investigation (2026-12-15)
+
+Evidence (packaged runtime `Saved`, logs, `state.json`, crash reports):
+`I:\GameDev\Backups\ZeroPayVR_ModDownloadEvidence_2026-12-15\`. The packaged game writes to
+`<build>\ZeroPayVR\Saved` (not `%LOCALAPPDATA%`).
+
+### Confirmed root cause: mod.io returns 404 for downloads because the game is not accepted
+* Game 10012 is **`status = 0` (NOT_ACCEPTED)** with `date_live = 0`, and it is absent from public listings.
+* `api_access_options = 3` means OPEN plus DOWNLOADS (direct downloads, no verification hash). AUTHORISED_DOWNLOADS
+  (4) and PAID_DOWNLOADS (8) are off.
+* Platform filtering is enabled (windows, linux, android, oculus), and every mod has one modfile per platform.
+* Mod.io documentation for `GET /games/{game}/mods/{mod}/files/{file}/download`: *"For an unaccepted game, the caller
+  must be a game team member, hold a token issued via the game API key, or subscribe to or own the requested mod;
+  otherwise the response is 404."* Direct-download access (bit 2) does not override this.
+* The game downloads anonymously. It sends no `Authorization` header, and it has no mod.io OAuth token at runtime:
+  tokens exist only in the creator email-auth and upload flows. "Subscribing" is local only, with no mod.io
+  `/subscribe` call. Every in-game download of 6106253, 6055676 and 5199871 therefore returns `404, error_ref 14000`.
+* The dashboard download works because the browser session belongs to a game-team member.
+* The game uses the correct game-specific host `g-10012.modapi.io`. The legacy `api.mod.io` returns 404 with a
+  deprecation message.
+* **Not a UE 5.9 regression.** `ZeroPay_HTTPEngine.cpp` and `ZeroPay_ModEngine_Download.cpp` are unchanged since
+  UE 5.5. The same 404 occurs outside Unreal, in the editor and on every platform (Windows, Android, Linux server),
+  because the download path is shared.
+* **Repair options, awaiting the user's decision:**
+  1. Get the game accepted or live on mod.io. This needs no code change.
+  2. Have players authenticate with mod.io (an OAuth token issued via the game API key, e.g. a Steam, EOS or Oculus
+     token exchange). Send `Authorization: Bearer` on the download request, sent to the API host only, and/or perform
+     real mod.io subscriptions.
+* Boost is **not** involved. The UE 5.5 Boost DLLs were engine USD/Boost runtime dependencies. The 5.9 executable
+  imports no Boost or zip library. Windows and Android unzip with the header-only `miniz_cpp`; Linux runs the system
+  `unzip`.
+
+### Diagnostics added (C++, rebuild required; behaviour unchanged)
+`ZeroPay_HTTPEngine.cpp` → `ZeroPayModioDiagnostics::LogRequestFailure`, called on non-2xx or transport failure in
+`GetModioFiles`, `GetModioModInfo` and `DownloadFile`. It logs:
+* the mod and file IDs parsed from the URL path;
+* transport result, `EHttpFailureReason`, HTTP status, content type and received bytes;
+* mod.io `code`, `error_ref` and `message` (only from small JSON bodies, with URLs removed and at most 160
+  characters).
+
+It never logs the URL, the API key, tokens, the hash or the raw body.
+
+### Separate issues (not the root cause)
+* **Blueprint divide-by-zero** (`BPO_ModioEngine`, download progress): progress divides by a content length of 0
+  when the response carries no `Content-Length`, as with the 404 body. The division needs a zero guard.
+* **Extraction attempted after a failed download:** `BPO_ModioEngine` calls `UnzipFileAsync` even when
+  `DownloadFile.OnFinish` reports failure, which produces the misleading "ZIP file does not exist". The unzip should
+  be skipped when the download fails.
+* **Retries:** 4 immediate subscription retries plus 3 update retries happen within about 3 seconds, with no backoff.
+* **Pre-existing download robustness:** the whole ZIP is buffered in memory (`GetContent`, then `SaveArrayToFile`;
+  mod 6055676 is 527 MB). Progress is passed as `int32`. A single shared temporary path `Saved/DownloadedFile.zip` is
+  used for every mod.
+* **Mod content version:** all uploaded mod files date from 2026-10, so they are UE 5.5 cooks. They need a UE 5.9
+  recook for every platform once downloads work (unverified, since no archive was obtained).
+* Leftover `Saved/Mods/<id>/state.json` (`file_id 0`) and `logo.png` stubs from the failed subscriptions.
+
+### VRE grip script async-loading ensure (read-only investigation; VRE not modified)
+* `Ensure condition failed: IsInGameThread()` at `Engine/Private/Tickable.cpp:140` fires once per launch.
+* Call chain: `UVRGripScriptBase::UVRGripScriptBase` (`VRGripScriptBase.cpp:34`) → `UGS_Default` → `UGS_GunTools` →
+  the `UZeroPay_GunTools_r1` CDO, created on the async loading thread while a Blueprint class is serialised.
+* `UVRGripScriptBase` inherits `FTickableGameObject` and uses its default constructor. In UE 5.9 that defaults to
+  `ETickableTickType::NewObject`, and the new ensure requires game-thread construction. The engine's own advice:
+  construct with `FTickableGameObject(ETickableTickType::Never)` and call `SetTickableTickType` after initialisation.
+  (`GetTickableTickType()` already returns `Never` for CDOs, so the CDO itself never ticks.)
+* **Impact:** non-fatal. A crash-report folder is written for each launch, and there is a theoretical race in tickable
+  registration.
+* **Fix (deferred; VRE change):** check whether upstream VRE for UE 5.6+ already changed this. Otherwise apply the
+  engine-recommended constructor change in `VRGripScriptBase.h/.cpp` and re-apply it on VRE upgrades, as for the
+  slider changes.
+
+### `LibOVRPlatformImpl64_1.dll` (MetaXRPlatform, Windows)
+* The game executable delay-loads `LibOVRPlatformImpl64_1.dll`. The plugin ships only the import library, and the DLL
+  is not staged in the package.
+* On the development PC it resolves from `C:\Program Files\Meta Horizon\Support\oculus-runtime\`, and
+  `ovr_PlatformInitializeWindows` succeeds.
+* **Risk:** on PCs without the Meta Horizon (Link) software, for example SteamVR-only users, Oculus Platform
+  initialisation may fail or fault at the first delay-loaded call.
+* **Test:** run the packaged game on a PC without Meta Horizon. Do not stage the DLL without checking Meta's
+  redistribution terms.
+
+## First UE 5.9 Linux dedicated server package (2026-12-16)
+
+* **Command:**
+  ```
+  BuildCookRun -target=ZeroPayVRServer -server -noclient -serverplatform=Linux -serverconfig=Development
+  -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter -archive
+  -archivedirectory=I:\GameDev\Builds\LinuxServer_Dev_UE59 -unattended -utf8output -nop4
+  ```
+  * The toolchain is v26_clang-20.1.8-rockylinux8, and Turnkey VerifySdk reports Valid.
+  * The UE 5.5 baseline was `LinuxServerCookInConsole.bat`, which built DebugGame and archived straight into the
+    deploy share.
+* **The first attempt failed** with a transient crash of clang 20.1.8 (`0xC0000005` in the "Remove Redundant
+  DEBUG_VALUE" pass) on the engine's `Module.PhysicsControl.cpp`, under heavy parallel compilation. The same unit
+  compiled cleanly twice in isolation, and an unchanged rerun succeeded. No source was changed. If it recurs, rerun,
+  or lower the UBT parallelism.
+* **The rerun succeeded:** cook of 6,701 packages with 0 errors, UAT exit code 0, and a pak of 15,125 entries. The pak
+  has no `/Game/NEW`, `/Game/ZeroPayMods`, `/Game/CodZombies`, ToolsetRegistry or MetaXR content.
+* **Binary:** an x86-64 ELF that needs at most GLIBC 2.28 (Ubuntu 22.04 has 2.35). `libsteam_api.so` and
+  `libEOSSDK-Linux-Shipping.so` resolve via RPATH inside the package.
+* **Archive layout:** UE 5.9 archives flat into `-archivedirectory`, without the `LinuxServer/` subfolder UE 5.5
+  created. The VM share `/media/sf_LinuxServer` is `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer`, so deploy into that
+  folder.
+* **Launch name:** the Development build starts `ZeroPayVRServer`, not `ZeroPayVRServer-Linux-DebugGame`.
+  `ZeroPayVRServer.sh` is regenerated accordingly.
+* **Deployment script:** `Saved/PackagingDiagnostics_LinuxServer_2026-12-16/deploy_linuxserver_ue59.sh`. It moves the
+  UE 5.5 deployment to a backup, then restores `ServerSample.json` and `Saved/Config`. The UE 5.5 mod paks are not
+  carried over.
+* **Stale UE 5.5 output** (LinuxServer cook, staging, DebugGame binaries, Boost `.so`) was moved to
+  `I:\GameDev\Backups\ZeroPayVR_UE55_LinuxServerCookStage_2026-12-16\`.
+
+## First UE 5.9 Quest 3 (Android ASTC) Development package (2026-12-16)
+
+* **Command:** `BuildCookRun -target=ZeroPayVR -platform=Android -cookflavor=ASTC -clientconfig=Development
+  -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter
+  -AdditionalCookerOptions=-PACKAGE=/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1 -archive
+  -archivedirectory=I:\GameDev\Builds\Android_ASTC_Dev_UE59 -unattended -utf8output -nop4`
+  * NDK r27c, SDK build-tools 36 (compileSdk 36), Java 21. Turnkey VerifySdk reports Valid.
+* **The Quest game instance must be passed as an explicit cook root for Android.**
+  * `BP_ZP_GameInstance_r1` loads `/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1` by soft class path
+    at runtime (`MakeSoftClassPath` → `LoadClassAsset_Blocking`), so the cooker never discovers it by reference.
+  * `Config/Android/DefaultGame.ini` (`AdditionalAssetDirectoriesToCook`) has no effect:
+    `AdditionalAssetDirectoriesToCook` is not a UE 5.9 setting, and `DefaultGame.ini` is not a platform layer (that
+    would be `AndroidGame.ini`).
+  * A platform-layer `DirectoriesToAlwaysCook` is also ignored, because the cooker reads `DirectoriesToAlwaysCook`
+    from the host (Windows editor) packaging settings only.
+  * Without the explicit cook root the asset is silently missing on Quest, and Meta ID/nonce → EOS login breaks.
+  * The asset is deliberately not cooked for Windows or the Linux server.
+* **Result:** full fresh cook of 6,702 packages with 0 errors, UAT exit code 0. The APK
+  `ZeroPayVR-arm64.apk` (850 MB) embeds the pak as `assets/main.obb.png` (`bPackageDataInsideApk=True`; no separate
+  OBB).
+* **APK details:**
+  * Package `com.GingerNinja.ZeroPayVR`, versionCode 7, arm64-v8a only.
+  * `minSdkVersion` is raised automatically from 25 to 32 (UE 5.9 NDK API level 32). `targetSdkVersion` stays 32.
+  * Supported devices: quest2, questpro, quest3, quest3s. Includes RECORD_AUDIO and INTERNET.
+  * Signed with the Android debug certificate, the same certificate as the UE 5.5 Quest APK, so it updates in place.
+  * zipalign with 16 KB alignment passes. `libEOSSDK.so` (EIK SDK) has 4 KB LOAD alignment, which is fine on Quest and
+    only matters for Google Play on 16 KB-page devices.
+* **Do not use the generated `Install_ZeroPayVR-arm64.bat` to update a device.** It uninstalls the app and deletes
+  `/sdcard/UnrealGame/ZeroPayVR` (saved data, downloaded mods). Use `adb install -r`.
+* **Security:** `zeropayvr.keystore` is tracked in git (commit `0b663118`), and its passwords are in
+  `Config/DefaultEngine.ini`. Development builds are signed with the debug key; the release key is only used for
+  distribution builds. Consider removing the keystore from version control and rotating it if the repository was ever
+  shared.
+* UE 5.5 Android outputs (about 31 GB) were moved to `I:\GameDev\Backups\ZeroPayVR_UE55_AndroidBuildOutputs_2026-12-16\`.
+
+## UE 5.9 runtime validation results (recorded 2026-12-16, reported by the user)
+
+| Test | Build | Result |
+|---|---|---|
+| Windows desktop and PCVR runtime, Steam authentication | Win64 Development package (2026-12-15) | Passed |
+| Mod subscription and download | Packaged Windows | Passed after the mod.io game-profile issue was resolved outside the project. UE 5.5-cooked mods still need UE 5.9 recooks (deferred). |
+| Linux dedicated server start | LinuxServer Development, deployed to `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer` | Passed |
+| Windows client → UE 5.9 Linux dedicated server | Win64 + LinuxServer | Passed |
+| Native Quest 3 runtime, without Link | Android ASTC Development APK (`I:\GameDev\Builds\Android_ASTC_Dev_UE59\ZeroPayVR-arm64.apk`) | Passed |
+| Quest 3 → UE 5.9 Linux dedicated server | Android ASTC + LinuxServer | Passed |
+| Quest 3 microphone voice heard on the Windows client | Android ASTC + Win64 (EIK voice) | Passed |
+
+New issue found during these tests: a departed player's pawn stays in the world (deferred item 6 under
+"Runtime validation checkpoint").
+
+### Regression test of the final packages (2026-12-16, reported by the user)
+
+The packages rebuilt after restoring the UE 5.5 plugin customisations (`UnrealEngine_Customisations.md` P1–P4) passed
+runtime regression testing on Windows, native Quest 3, Linux dedicated server connectivity and voice. Individual edge
+cases from the suggested test list (for example FindSessionByID before EOS login, or a controller lost during logout)
+were not separately confirmed and remain untested.

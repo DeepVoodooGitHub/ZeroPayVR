@@ -85,9 +85,29 @@ To check it worked, the patched file should match `manifest_modified.sha256`. Th
 `ZEROPAY COMPATIBILITY WORKAROUND`. Alternatively, build with `ZEROPAY_DISABLE_OVR_UNIFIED_TELEMETRY=0`.
 The same patch must be re-applied after any reinstall of MetaXRPlatform 1.210.0 from Fab or Meta.
 
+**Second required ZeroPay patch: no Meta Platform subsystem on Windows (2026-12-16).** `UOvrPlatformSubsystem::
+ShouldCreateSubsystem` in `Source/OVRPlatform/Private/OVRPlatformSubsystem.cpp` returns false on Windows
+(`ZEROPAY_DISABLE_OVR_SUBSYSTEM_ON_WINDOWS`, default 1). This restores the UE 5.5 behaviour: Windows desktop/PCVR uses
+Steam, and only Quest uses Meta Platform (entitlement, user ID/nonce → EOS). Keep the telemetry patch as well. Backup,
+patch and checksums: `I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_WindowsSubsystemOff_2026-12-16\`. After restoring
+MetaXRPlatform, apply both patches from the repository root and rebuild:
+
+```powershell
+git apply --unsafe-paths 'I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_TelemetryWorkaround_2026-12-15\ZeroPay_OVRTelemetry_Workaround.patch'
+git apply --unsafe-paths 'I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_WindowsSubsystemOff_2026-12-16\ZeroPay_OVRSubsystem_WindowsOff.patch'
+```
+
+The patched files must match each backup's `manifest_modified.sha256`. In a Windows log, `LogOvrPlatform:
+UOvrPlatformSubsystem::Initialize` must no longer appear; on Quest it must.
+
 To verify the restore, compare hashes against the `manifest_EOSIntegrationKit.sha256` and
 `manifest_MetaXRPlatform.sha256` files in the backup. `sha256sum -c` from Git Bash works for this, run inside
 each plugin folder.
+
+**Last verified 2026-12-16 (final migration checkpoint):** all 208 EIK SDK files (`EIKSDK/{Bin,Include,Lib,Tools}`)
+match `manifest_EOSIntegrationKit.sha256`. Every MetaXRPlatform file matches `manifest_MetaXRPlatform.sha256`
+except the two ZeroPay-patched files (`OVRPlatformEngineTelemetry.cpp`, and since 2026-12-16 `OVRPlatformSubsystem.cpp`, plus the rebuilt binaries), which is expected: the PostFix manifest records Meta's original file, and the
+working copy matches `modified/` in the TelemetryWorkaround backup. Both paths are still untracked and git-ignored.
 
 **Alternative sources:**
 * The EOS SDK 1.16.4 is available from the Epic Developer Portal. Install it into `EIKSDK/{Bin,Include,Lib}` with

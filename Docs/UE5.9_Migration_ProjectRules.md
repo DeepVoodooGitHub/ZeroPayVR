@@ -71,3 +71,57 @@ Notes:
 | `r.TranslucencyVolumeBlur` | `r.TranslucencyLightingVolume.Blur` | Renamed in `Config/DefaultScalability.ini` (EffectsQuality@0–3); value unchanged (0) |
 | `r.TranslucencyLightingVolumeDim` | `r.TranslucencyLightingVolume.Dim` | Renamed in `Config/DefaultScalability.ini` (EffectsQuality@0–3); value unchanged (4) |
 | `r.Mobile.VirtualTextures` | `r.VirtualTextures`, per platform | Commented out in `Config/DefaultEngine.ini`. Virtual texturing is already off globally (`r.VirtualTextures=False`) and no engine platform ini overrides it, so Quest is unaffected |
+
+---
+
+## 4. Base game and server packaging exclusions (permanent, recorded 2026-12-15)
+
+Every base game and dedicated server build must exclude these directories, and all their descendants, from
+cooking and from the packaged pak/container files. This applies to Windows, Linux and Android.
+
+| Directory | On disk | Why |
+|---|---|---|
+| `/Game/NEW` | `Content/NEW/` | Legacy conversion source material (see section 1). |
+| `/Game/ZeroPayMods` | `Content/ZeroPayMods/` | UGC mods (for example `UGC5199871` TDM, `UGC6005574` CODz), cooked and distributed separately through the ZeroPay mod packaging pipeline. |
+
+* **Configuration:** `Config/DefaultGame.ini`, `[/Script/UnrealEd.ProjectPackagingSettings]`:
+  `+DirectoriesToNeverCook=(Path="/Game/NEW")` and `+DirectoriesToNeverCook=(Path="/Game/ZeroPayMods")`.
+  `/Game/CodZombies` is also never-cooked. Do not remove or weaken these entries, and do not add them to
+  `DirectoriesToAlwaysCook`, `MapsToCook` or command-line map lists.
+* **Do not confuse** `/Game/ZeroPayMods` with the `/ZeroPayMod/` plugin mount point
+  (`Plugins/ZeroPayMod/Content`). That plugin holds core gameplay assets and must be cooked normally (it is in
+  `DirectoriesToAlwaysCook`).
+* **Verification:** After every base game or server package, list the actual pak/container contents and confirm
+  that no `/Game/NEW/` or `/Game/ZeroPayMods/` package (`ZeroPayVR/Content/NEW/...`,
+  `ZeroPayVR/Content/ZeroPayMods/...`) is present. Checking the configuration alone is not enough.
+* **Dependencies:** If an active base-game asset references excluded content, the reference is left uncooked.
+  Report it against the active asset with its packaging impact (a missing asset at runtime). Never resolve it by
+  cooking excluded content. For example, `BP_ZP_GunBase_r1` references the legacy sound
+  `/Game/NEW/mod/snd/Game_SFX/BoardBreak/wall/stone_break_01`, which is therefore not present in packaged builds.
+* **Scope:** These exclusions apply to base game and server packaging. They do not apply to standalone UGC cook
+  operations that the user explicitly requests.
+
+* **Android/Quest cook root (recorded 2026-12-16):** every Android cook must pass
+  `-AdditionalCookerOptions=-PACKAGE=/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1`
+  (`Quest3CookInConsole.bat` does). The asset is soft-loaded, so without it the Quest build silently lacks Meta → EOS
+  login. It must not be cooked for Windows or the Linux server. Details: `UE5.9_Migration_Packaging.md` §3.1.
+
+### 4.1 Editor-only AI tooling data excluded from paks
+
+`Config/DefaultPakFileRules.ini` (section `ExcludeToolsetRegistryManifestSeed`, `bExcludeFromPaks=true`, no
+platform filter) removes the following from every base game and server pak:
+
+* `Engine/Plugins/Experimental/ToolsetRegistry/Content/ToolsetManifestSeed.*`
+* `Engine/Plugins/Experimental/ToolsetRegistry/Content/ToolsetManifestSeed/...`
+
+UE 5.9's `ToolsetRegistryEditor` module adds these to every cook through `UE::Cook::FDelegates::ModifyCook`.
+The plugin is disabled in the Game and Server targets, so the data is unusable at runtime. Keep this rule while
+the editor has the Unreal MCP / AI toolset plugins enabled.
+
+### 4.2 Licensing of legacy `/Game/NEW` audio
+
+`/Game/NEW/mod/snd/Game_SFX/BoardBreak/wall/stone_break_01` (and its siblings `stone_break_00/02/04`) was
+imported from `.../WraithXCOD/.../exported_files/world_at_war_sp/sounds/...`, which is audio extracted from
+*Call of Duty: World at War*. No redistribution rights are established. **Never copy legacy `/Game/NEW` assets
+into cooked production directories without confirmed redistribution rights.** On 2026-12-15 the user decided to
+clear the `BP_ZP_GunBase_r1` reference to this sound (set it to None) instead of distributing it.
