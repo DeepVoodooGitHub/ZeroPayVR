@@ -590,13 +590,10 @@ EEIK_LoginStatus UEIK_BlueprintFunctions::GetLoginStatus(const int32 LocalUserNu
 			{
 			case ELoginStatus::NotLoggedIn:
 				return EEIK_LoginStatus::NotLoggedIn;
-				break;
 			case ELoginStatus::UsingLocalProfile:
 				return EEIK_LoginStatus::UsingLocalProfile;
-				break;
 			case ELoginStatus::LoggedIn:
 				return EEIK_LoginStatus::LoggedIn;
-				break;
 			default:
 				return EEIK_LoginStatus::NotLoggedIn;
 			}
@@ -674,6 +671,13 @@ TArray<uint8> UEIK_BlueprintFunctions::StringToByteArray(const FString& DataToCo
 FEIKUniqueNetId UEIK_BlueprintFunctions::GetUserUniqueID(const APlayerController* PlayerController, bool& bIsValid)
 {
 #if ENGINE_MAJOR_VERSION == 5
+	// ZeroPay: restored UE 5.5 fix (Docs/UnrealEngine_Customisations.md P3) - a controller can already be gone, for
+	// example during logout. Return an invalid ID instead of dereferencing null.
+	if (!IsValid(PlayerController))
+	{
+		bIsValid = false;
+		return FEIKUniqueNetId();
+	}
 	if(const APlayerState* PlayerState = PlayerController->PlayerState; !PlayerState)
 #else
 	if(!PlayerController)

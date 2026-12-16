@@ -27,7 +27,26 @@ void UEIK_FindSessionByID_AsyncFunction::FindSession()
 	{
 		if(const IOnlineSessionPtr SessionPtrRef = SubsystemRef->GetSessionInterface())
 		{
-			const FUniqueNetIdPtr SearchingUserId = IOnlineSubsystem::Get()->GetIdentityInterface()->GetUniquePlayerId(0);
+			// ZeroPay: restored UE 5.5 fix (Docs/UnrealEngine_Customisations.md P4). Before EOS login completes there is no
+			// local user ID; complete through OnFail (once) instead of dereferencing null or leaving the node waiting.
+			const IOnlineIdentityPtr IdentityRef = SubsystemRef->GetIdentityInterface();
+			const FUniqueNetIdPtr SearchingUserId = IdentityRef.IsValid() ? IdentityRef->GetUniquePlayerId(0) : nullptr;
+			if (!SearchingUserId.IsValid())
+			{
+				if (bDelegateCalled)
+				{
+					return;
+				}
+				bDelegateCalled = true;
+				OnFail.Broadcast(FSessionFindStruct());
+				SetReadyToDestroy();
+#if ENGINE_MAJOR_VERSION == 5
+				MarkAsGarbage();
+#else
+				MarkPendingKill();
+#endif
+				return;
+			}
 			const FUniqueNetIdRef UserNetId = FUniqueNetIdString::Create(SearchingUserId.Get()->ToString(),"EIK");
 			const FUniqueNetIdRef SessionID = FUniqueNetIdString::Create(Var_SessionID,"EIK");
 #if ENGINE_MAJOR_VERSION == 5
