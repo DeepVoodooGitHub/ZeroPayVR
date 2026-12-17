@@ -464,10 +464,9 @@ It never logs the URL, the API key, tokens, the hash or the raw body.
     only matters for Google Play on 16 KB-page devices.
 * **Do not use the generated `Install_ZeroPayVR-arm64.bat` to update a device.** It uninstalls the app and deletes
   `/sdcard/UnrealGame/ZeroPayVR` (saved data, downloaded mods). Use `adb install -r`.
-* **Security:** `zeropayvr.keystore` is tracked in git (commit `0b663118`), and its passwords are in
-  `Config/DefaultEngine.ini`. Development builds are signed with the debug key; the release key is only used for
-  distribution builds. Consider removing the keystore from version control and rotating it if the repository was ever
-  shared.
+* **Security (superseded 2026-12-16):** the release keystore and every EOS/mod.io/AFS credential were in the public
+  repository. They are now treated as compromised, moved to git-ignored local config, the keystore untracked and
+  retired. See `Docs/Credentials.md` (rotation pending approval).
 * UE 5.5 Android outputs (about 31 GB) were moved to `I:\GameDev\Backups\ZeroPayVR_UE55_AndroidBuildOutputs_2026-12-16\`.
 
 ## UE 5.9 runtime validation results (recorded 2026-12-16, reported by the user)
@@ -491,3 +490,109 @@ The packages rebuilt after restoring the UE 5.5 plugin customisations (`UnrealEn
 runtime regression testing on Windows, native Quest 3, Linux dedicated server connectivity and voice. Individual edge
 cases from the suggested test list (for example FindSessionByID before EOS login, or a controller lost during logout)
 were not separately confirmed and remain untested.
+
+## Credential handling (2026-12-16) – open items
+
+See `Docs/Credentials.md`. Mechanism implemented and preflighted; not yet built, committed or pushed.
+
+* **Rotation:** done 2026-12-17 (`Docs/Credentials.md` §7), including deletion of the `VoiceArtifact` EOS client and a
+  new release key (`zeropayvr-upload-v2.jks`, signing test passed). Still open: Meta dashboard key-hash check, mod.io
+  test OAuth tokens, retiring the unused first upload key, least-privilege review of the EOS client policies.
+* **Voice room tokens:** moved to the dedicated server on 2026-12-17 (`Docs/Credentials.md` §2a). Server policy
+  verified, packaged validation passed and the `VoiceArtifact` client deleted (2026-12-17). Secure transport is **release-blocking**
+  (accepted for development/trusted-network testing only, user decision 2026-12-17; below).
+* **Public git history** still holds the old values. Optional history rewrite (filter-repo + force push) after
+  revocation: user decision.
+* The ZeroPayMod mod.io key change (`ZeroPayModIO::GetApiKey()`) was compiled into the 2026-12-17 packages; mod.io
+  worked in the packaged runtime test.
+
+## Voice: dedicated-server tokens (2026-12-17)
+
+Supported architecture for the current release baseline: EOS voice chat in **dedicated-server games only**, with room
+tokens issued by the server (`Docs/Credentials.md` §2a). Changes: ZeroPayMod `Voice/ZeroPay_VoiceTokenService.*` and
+`Voice/ZeroPay_VoiceAuthComponent.*` (new; Build.cs + `.uplugin` dependencies `EIKSDK`, `EIKShared`,
+`EOSIntegrationKit`, `VoiceChat`, `CoreOnline`), `BP_ZP_PlayerController_r1` (component `ZeroPayVoiceAuth` added; `SpawnPawn` server branch authorises
+the room; the voice login uses the EOS Product User ID; `GetPublicIP` → `EOSRoomToken` replaced by
+`RequestVoiceRoomCredentials`), EIK P5/P6 (`UnrealEngine_Customisations.md`), `VoiceArtifactName=ClientArtifact`.
+
+Found during the audit (fixed by this change):
+
+* The room name was the literal `Test123` for every server in the deployment, so players on different servers shared
+  one voice room. Now `Test123-<per-server-process id>`.
+* The voice login used `NetworkPlayerName` (the Steam/Meta display name). EIK converts the login name to a Product
+  User ID (`FEOSVoiceChatUser::Login`), so display names that are not a PUID failed or mismatched the token's
+  participant ID. Now the EOS Product User ID, which is also what the positional `EIKVoiceChatSynthComponent` matches
+  against `PlayerState` unique IDs.
+* Every pawn (re)spawn reconnected voice (leave + rejoin, new token). Fixed (user requirement 2026-12-17): voice
+  membership now belongs to the player's connection and authorised room, not the pawn. `AuthorizeVoiceChannel`
+  returns false for the same room while the client holds delivered credentials or a request is in flight, so
+  `SpawnPawn` does not call `ConnectVoiceChatEvent_OWNER`: no leave/rejoin, no new token. If credentials were never
+  delivered (e.g. the client gave up), it re-prompts at most once per 30 s, so rapid respawning cannot exhaust the
+  rate limit (2 s / 12 per 10 min). A changed room starts a new authorisation. Positional voice needs no rejoin:
+  EIK resolves the speaker's pawn from `PlayerState->GetPawn()` on every audio frame.
+
+Open:
+
+* **Transport confidentiality — RELEASE-BLOCKING.** Dedicated-server traffic is unencrypted UDP (no `PacketHandler`
+  AES-GCM / encryption-token handshake). The client's EOS ID token and the server-issued participant token can be read
+  on the network path. User decision 2026-12-17: accepted risk for **development and trusted-network testing only**;
+  packet encryption and network-driver changes deliberately not implemented now. Before any public release: review and
+  implement secure transport, and protection against ID-token interception and replay (see "Deferred" below).
+* The `VOIPTalker` component on `BP_ZP_VRCharacter_r1` is inert (EIK OSS has no voice interface); harmless, left.
+* `UEIK_Connect_VerifyIdToken` (EIK Blueprint node) captures the SDK callback data pointer in an `AsyncTask`
+  (use-after-free); not used – ZeroPay calls `EOS_Connect_VerifyIdToken` directly. Avoid that node.
+
+Runtime validation 2026-12-17 (packages of 2026-12-17; user test + review of the server, Windows and Quest logs):
+
+| Test | Result |
+|---|---|
+| Server start: `Voice token service started (dedicated server). Server credentials available.` | Passed |
+| Windows and Quest: voice login with the EOS Product User ID, server-issued credentials, join of `Test123-<server id>` on the first attempt (one request each) | Passed |
+| Two-way voice Windows ↔ Quest; positional audio and distance attenuation | Passed (user) |
+| Quest standby (~21 s): RTC "broken Ping-Pong", EOS SDK conference reconnection to the same room in ~4 s, no new token request; voice resumed (user) | Passed |
+| EOS identity verification, HTTP 401/403, rate-limit refusals | None logged (all are logged on failure; success is not logged) |
+| No token, ID token, secret, `Authorization` value or response body in server, Windows or Quest logs (fingerprint + pattern scan) | Passed |
+| Test 3 respawn (no deaths in the logs) and map travel (no server travel) | **Not tested** |
+| Our component's rejoin after an error channel exit (new token): the SDK reconnected by itself, so this path did not run | Not exercised |
+| Tests 4, 6–9 (disconnect during request, second server, listen server/standalone, spam, missing permission) | Not tested |
+
+Voice regression tests (packaged; Windows PCVR, Quest 3, Linux dedicated server):
+
+1. Two clients (Windows + Quest) on the Linux server: both hear each other; positional attenuation (`ATT_Voice`)
+   follows the speaking pawn; mute/volume/transmit controls and voice activation behave as before.
+2. Server log: `Voice token service started (dedicated server). Server credentials available.`; no token, ID token,
+   response body or `Authorization` value in any client or server log (search for `participant`, `eyJ`, `Bearer`).
+3. Respawn: die and respawn repeatedly (also rapidly): voice stays connected without a leave/rejoin; the server logs
+   no new token request; positional audio follows the new pawn. Map travel: voice reconnects to the new server
+   room; the old room is left (`DisconnectVoice`); no duplicate joins.
+4. Disconnect a client while its request is pending (quit during spawn): server logs no delivery, no crash.
+5. Kill the client's network briefly (or stop the RTC connection): the client requests a new token and rejoins.
+6. Second Linux server instance (or restart): players on different servers do not hear each other.
+7. Listen-server host and standalone game: gameplay works; voice is simply unavailable (client log: "Voice
+   unavailable: not connected to a dedicated server."), no errors that block play.
+8. Spam: repeated requests within 2 s are refused and retried with back-off; no server-side request storm.
+9. Remove the server's `createRoomToken` permission (or use a wrong server secret) on a test deployment: server logs
+   `HTTP 403`/`401` only, clients report voice unavailable, gameplay continues.
+
+## Deferred: listen-server sessions and voice (recorded 2026-12-17, not started)
+
+Listen-server multiplayer must keep working, but these are explicitly deferred (user decision 2026-12-17):
+
+1. **Packaged listen-server session support and EOS session discovery** – not investigated for UE 5.9 packages.
+2. **Internet connectivity and NAT traversal for packaged listen servers** (EOS P2P relay vs direct IP).
+3. **Secure EOS lobby-managed voice for listen servers** (EOS lobby RTC rooms: the lobby owner/backend manages the
+   room, so no client ever needs a token-minting secret). Until then listen-server games have no voice.
+   `Content/VRE/Level/ServerMenu/3DMenu.uasset` already references the EIK session setting `bUseLobbiesVoiceChat`.
+4. **Secure network transport (RELEASE-BLOCKING).** Dedicated-server connections are unencrypted; EOS ID tokens and
+   voice participant tokens cross the network in clear. Accepted for development and trusted-network testing only
+   (user decision 2026-12-17). Before any public release: UE packet encryption (or equivalent) for dedicated-server
+   connections, plus a review of ID-token interception and replay (e.g. bind the ID token to the connection, short
+   lifetime, nonce). Not started; no network-driver change made.
+5. **Community-hosted dedicated servers: secure credential provisioning (recorded 2026-12-17, not started).**
+   Community-hosted dedicated servers are intended in future. Today the Linux server package embeds the trusted-server
+   EOS client (`ServerArtifact`, `Config/DedicatedServerEngine.ini`, staged into the server pak), so **every Linux
+   server package is a private development build** and must never be given to third parties. Before community
+   hosting: no shared server secret in distributed server builds. Options to evaluate: per-operator EOS clients issued
+   and revoked by us, a ZeroPay backend that issues voice tokens and verifies servers, or EOS lobby-managed voice.
+   Also needed: operator registration/revocation, rate limits per operator, and audit of which server issued which
+   token.

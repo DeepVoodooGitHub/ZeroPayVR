@@ -55,5 +55,29 @@ audit work, read `Docs/UE5.9_Migration_ProjectRules.md`. The details live there;
 - UGC mods cooked with UE 5.5 must be recooked with UE 5.9 before redistribution.
 - Never modify the engine (`X:\UE5.9`, clean `5.9.0-release`). Every engine or third-party plugin customisation, past
   and present, is recorded in `Docs/UnrealEngine_Customisations.md`; keep it up to date.
-- Never print or commit new credentials. `zeropayvr.keystore` and some keys in `Config/*.ini` are already tracked;
-  do not rotate, remove or rewrite history without the user's explicit instruction.
+- Credentials (Docs/Credentials.md): the repository is PUBLIC. Never put a credential in a tracked file, a command
+  line, a log or a chat, and never print one (fingerprints only). They live only in the git-ignored
+  `Config/GeneratedEngine.ini` (player-client: staged into every package), `Config/DedicatedServerEngine.ini`
+  (trusted-server: dedicated server packages only) and `Config/UserEngine.ini` (build machine only: Android signing,
+  AFS token; never staged). Release keystores live outside the repository. Never enter credentials through Project
+  Settings (it writes tracked `DefaultEngine.ini`). The packaging scripts run
+  `Tools/Credentials/Check-ZeroPayCredentials.ps1`; keep it. Rotation and history rewrites need the user's instruction.
+- Android signing: the release (upload) keystore is `I:\GameDev\Secrets\ZeroPayVR\android\zeropayvr-upload-v2.jks`, alias
+  `zeropayvr-upload`, created by the user with Java 21 keytool (`X:\UnrealToolchains\Java21`); its password is typed
+  only into `Config/UserEngine.ini`. The retired `zeropayvr.keystore` exists only in
+  `I:\GameDev\Secrets_Offline\ZeroPayVR\2026-12-16_pre-rotation_COMPROMISED\`; never reuse or copy it. Development APKs
+  are debug-signed. Android File Server must never ship: keep `bIncludeInShipping=False` and
+  `bAllowExternalStartInShipping=False`; development builds are USB-only (`bAllowNetworkConnection=False`,
+  `ConnectionType=USBOnly`); its token lives only in `UserEngine.ini` (never `[AUTO]`, never saved from Project
+  Settings).
+- Voice chat (supported architecture): EOS room tokens are issued only by the dedicated server
+  (`Plugins/ZeroPayMod/Source/ZeroPayMod/Voice/`, `Docs/Credentials.md` §2a). Listen-server and standalone games have no
+  voice (deferred work in `Docs/UE5.9_Migration_TechnicalDebt.md`). Never put a voice or other privileged EOS client in
+  `Config/GeneratedEngine.ini` (only `ClientArtifact`; `VoiceArtifactName=ClientArtifact`), never re-enable EIK's
+  client-side `EOSRoomToken`, and never log tokens, ID tokens or HTTP bodies/headers.
+  Voice membership is tied to the player's connection and room, not the pawn (no rejoin/new token on respawn).
+  Unencrypted dedicated-server transport is accepted for development/trusted-network testing only and is
+  release-blocking (`Docs/UE5.9_Migration_TechnicalDebt.md`, "Deferred" item 4).
+- The credential pre-commit hook is installed in this clone (`.git/hooks/pre-commit`); never commit with
+  `--no-verify`. Credential status and remaining tasks (least-privilege review, first upload key retirement, Meta key hash, mod.io test tokens):
+  `Docs/Credentials.md` section 7.

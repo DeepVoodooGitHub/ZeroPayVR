@@ -52,10 +52,15 @@ In UE 5.5 these plugins lived in `Engine/Plugins/MarketPlace/`. For UE 5.9 the u
 | P2 | `Plugins/EOSIntegrationKit/Source/EIKVoiceChat/Private/EOSVoiceChatUser.cpp` | `if(Objects[0])` → `if (Objects.Num() > 0 && IsValid(Objects[0]))` at all three sites with the same pattern in UE 5.9: `OnChannelDisconnected` (the UE 5.5 fix), and the participant-joined and participant-left branches of `OnChannelParticipantStatusChanged`. Voice routing, delegate order (`OnVoiceChatChannelExitedDelegate`, `RemoveChannelSession`) unchanged. | UE 5.9 EIK still indexed the possibly-empty array at all three sites. |
 | P3 | `Plugins/EOSIntegrationKit/Source/OnlineSubsystemEIK/AsyncFunctions/Extra/EIK_BlueprintFunctions.cpp`, `GetUserUniqueID` | `!IsValid(PlayerController)` → `bIsValid = false`, empty `FEIKUniqueNetId` (the same result the function already returns for a missing player state). Build fix in the same file: three unreachable `break;` after `return` in `GetLoginStatus` removed (clang `-Wunreachable-code-break` once the file compiles outside the unity build). | – |
 | P4 | `Plugins/EOSIntegrationKit/Source/OnlineSubsystemEIK/AsyncFunctions/Sessions/EIK_FindSessionByID_AsyncFunction.cpp`, `FindSession` | Null-checks the identity interface and the local user ID. On failure: `OnFail` broadcast once (guarded by `bDelegateCalled`), then `SetReadyToDestroy` + `MarkAsGarbage`, exactly like the node's existing failure paths, so the Blueprint node completes instead of waiting or crashing. | Improves on the UE 5.5 fix, which returned silently. |
+| P5 | `Plugins/EOSIntegrationKit/Source/EIKVoiceChat/Functions/EVIK_Functions.cpp`, `UEVIK_Functions::EOSRoomToken` (2026-12-17) | Client-side room-token minting disabled: unless `ZEROPAY_ALLOW_CLIENT_VOICE_ROOM_TOKEN` is defined to 1 (default 0) the function logs one error and fires its delegate with failure; the original body is compiled out. The four `UE_LOG` lines that printed the OAuth response, the room response, the client base URL and the participant token are deleted (also from the compiled-out body). | The path needed a privileged voice client secret in every player build. Tokens are now issued by the dedicated server (`ZeroPayMod/Voice`, `Docs/Credentials.md` §2a). Backup of the original: `I:\GameDev\Backups\VoiceRedesign_2026-12-17\EVIK_Functions.cpp.orig`. |
+| P6 | `Plugins/EOSIntegrationKit/Source/EIKShared/Private/EOSSDKManager.cpp`, `LogAuthInfo` / `LogConnectInfo` (the `EOSSDK INFO` console dump) (2026-12-17) | `AccessToken`, `RefreshToken` and both `IdToken` lines print `<redacted>` instead of the value (they were already excluded from Shipping; now also from Development). | Tokens must never reach logs. Backup: `...\VoiceRedesign_2026-12-17\EOSSDKManager.cpp.orig`. |
 
 Backups: `I:\GameDev\Backups\ZeroPayVR_MetaXRPlatform_WindowsSubsystemOff_2026-12-16\` (P1, because MetaXRPlatform is
 not in git: original, modified, patch, checksums). P2–P4 are in git with the EIK source. The UE 5.5 originals stay in
 `I:\GameDev\Backups\UE55_EngineCustomisations\`.
+
+P5–P6 (2026-12-17) are compiled but not yet packaged or runtime-tested; their regression tests are the voice tests in
+`Docs/UE5.9_Migration_TechnicalDebt.md` ("Voice: dedicated-server tokens").
 
 Status: the rebuilt packages passed runtime regression testing on Windows, Quest 3, Linux server connectivity and voice
 (reported by the user, 2026-12-16). The edge cases below were not individually confirmed.
@@ -71,7 +76,7 @@ quitting the Quest client mid-session. FindSessionByID before and after EOS logi
   every VRE upgrade. Details: `UE5.9_Migration_ProjectRules.md` §2.
 * **MetaXRPlatform 1.210.0** – P1 above, plus the Windows-only telemetry crash workaround in `OVRPlatformEngineTelemetry.cpp`
   (`ZEROPAY_DISABLE_OVR_UNIFIED_TELEMETRY`). Details and patch: `UE5.9_Migration_ThirdParty.md`.
-* **EOSIntegrationKit** – P2–P4 above, plus UE 5.9 API/memory-safety migration changes (e.g. `EIKStringBuffers` in
+* **EOSIntegrationKit** – P2–P6 above, plus UE 5.9 API/memory-safety migration changes (e.g. `EIKStringBuffers` in
   `EIK_SharedFunctionFile.h`); known defects in `UE5.9_Migration_TechnicalDebt.md`.
 * **PakLoader** – UE 5.9 API port (`FPakFile::FFilenameIterator` no longer copyable).
 * ZeroPay's own plugins (`ZeroPayMod`, `ZeroPayModCore`, editor plugins) are project code, not customisations.

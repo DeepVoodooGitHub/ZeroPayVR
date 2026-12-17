@@ -97,6 +97,15 @@ and check: 0 entries under `Content/NEW/`, `Content/ZeroPayMods/`, `Content/CodZ
 entries; the four maps are present; on Quest, `ZeroPayMod/Content/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1`
 is present. Logs and listings from the validated builds are in `Saved/PackagingDiagnostics_*`.
 
+### Credential preflight (2026-12-16)
+
+All three scripts first run `Tools/Credentials/Check-ZeroPayCredentials.ps1 -Target <Windows|Quest|LinuxServer>` and
+stop before UAT if a git-ignored credential file is missing or incomplete, the trusted-server artifact is in the
+client-staged file, or a secret is tracked. Credentials live in `Config/GeneratedEngine.ini` (all packages),
+`Config/DedicatedServerEngine.ini` (Linux server package only) and `Config/UserEngine.ini` (never packaged). After each
+package also verify, by fingerprint only, that no client pak contains `DedicatedServerEngine.ini` or the server secret.
+Details: `Docs/Credentials.md`.
+
 ## 4. Engine-adjacent customisations that must survive upgrades
 
 * **VRExpansionPlugin** – ZeroPay `VRSliderComponent` progress events (`// ZeroPay`); see ProjectRules §2.
@@ -129,6 +138,7 @@ is present. Logs and listings from the validated builds are in `Saved/PackagingD
 |---|---|---|
 | 2026-12-15/16 | First validated set, preserved as `I:\GameDev\Builds\*_validated_2026-12-16` | Runtime-tested on all platforms. **The Windows package (built 2026-12-15 14:50) predates the mod.io diagnostic logging** (`[ZeroPay mod.io] … failed`, added 16:22); the Linux server and Quest packages contain it. |
 | 2026-12-16 (evening) | `Win64_Dev_UE59`, `LinuxServer_Dev_UE59`, `Android_ASTC_Dev_UE59` | Rebuilt after restoring the UE 5.5 plugin customisations (`UnrealEngine_Customisations.md` P1–P4). UAT exit 0 and 0 cook errors on all three; pak content lists identical to the validated set; all three contain the mod.io diagnostics. **Runtime regression testing passed (reported by the user, 2026-12-16): Windows, Quest 3, Linux dedicated server connectivity and voice.** These are the current reference packages. Diagnostics: `Saved/PackagingDiagnostics_PluginRestore_2026-12-16/`. |
+| 2026-12-17 | `Win64_Dev_UE59`, `LinuxServer_Dev_UE59`, `Android_ASTC_Dev_UE59` | Rotated credentials + dedicated-server voice tokens (`Credentials.md` §2a). Previous set preserved as `*_pluginRestore_2026-12-16`. UAT exit 0, 0 cook errors on all three (warnings 70/64/64). Pak lists identical to the previous set except the new `Config/GeneratedEngine.ini` (all) and `Config/DedicatedServerEngine.ini` (Linux only). Fingerprint verification: Windows/Quest hold only `ClientArtifact` + mod.io key, no server secret, no VoiceArtifact; Linux holds `ServerArtifact` (private development build, never distribute); no old credential value, signing password, keystore, JWT/Bearer token in any package; Quest: AFS USB-only (`bAllowNetworkConnection=false` in the manifest), debug-signed (same certificate as before), OVR game instance present; the AFS token is embedded in the development APK's dex by design. Linux server deployed 2026-12-17 11:08 with `DeployLinuxServer.sh` (mods, `ServerSample.json` ×2 and `Saved/Config` kept); backup `I:\GameDev\Backups\ZP_Bin_LinuxServer_2026-12-17_110809` (private: contains server credentials). **Runtime testing passed 2026-12-17** (user + log review): Windows ↔ Quest voice through the Linux server with server-issued tokens, positional audio, Quest standby reconnection; respawn and map travel not exercised (`UE5.9_Migration_TechnicalDebt.md`, voice section). Diagnostics: `Saved/PackagingDiagnostics_CredRotation_2026-12-17/`. |
 
 Build note: UBT's adaptive unity build compiles locally modified files on their own. Clang (Linux, Android) then
 reported `-Wunreachable-code-break` errors in `EIK_BlueprintFunctions.cpp` (`GetLoginStatus`) that the unity build had
