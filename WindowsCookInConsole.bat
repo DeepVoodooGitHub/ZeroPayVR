@@ -12,6 +12,16 @@ set UE_ROOT=X:\UE5.9
 set PROJECT=I:\GameDev\ZeroPayVR\ZeroPayVR.uproject
 set ARCHIVE=I:\GameDev\Builds\Win64_Dev_UE59
 
+rem Credential preflight: checks the git-ignored local credential files (Docs/Credentials.md) and that no secret is
+rem tracked. It prints names only, never values. Credentials are never passed on the command line.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Tools\Credentials\Check-ZeroPayCredentials.ps1" -Target Windows
+if errorlevel 1 (
+    echo.
+    echo Credential preflight FAILED - nothing was built. Needs Config\GeneratedEngine.ini - player-client credentials.
+    pause
+    exit /b 1
+)
+
 if exist "%ARCHIVE%\ZeroPayVR.exe" (
     echo Previous package found in %ARCHIVE% - it will be overwritten. Move it aside first if you want to keep it.
     pause

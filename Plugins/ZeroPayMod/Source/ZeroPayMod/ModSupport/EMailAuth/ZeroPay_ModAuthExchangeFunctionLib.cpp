@@ -148,7 +148,7 @@ void UZeroPay_ModAuthExchangeFunctionLib::RequestAuthExchangeCode(FLatentActionI
     const int64 ExpiryTs = FDateTime::UtcNow().ToUnixTimestamp() + 31535999 ;
     const FString Body = FString::Printf(
         TEXT("api_key=%s&%s=%s&%s=%s"),
-        *UrlEncodeStrict(*FAPIKey),
+        *UrlEncodeStrict(*ZeroPayModIO::GetApiKey()),
         *FormUrlEncode(TEXT("security_code")),
         *FormUrlEncode(SecurityCode),
         * FormUrlEncode(TEXT("date_expires")),

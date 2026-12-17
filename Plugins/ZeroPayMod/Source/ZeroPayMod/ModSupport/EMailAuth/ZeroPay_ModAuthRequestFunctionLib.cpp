@@ -146,7 +146,7 @@ void UZeroPay_ModAuthRequestFunctionLib::RequestEMailAuthCode(FLatentActionInfo 
     const FString Endpoint = FString::Printf(TEXT("https://g-%s.modapi.io/v1/oauth/emailrequest"), *FGameID);
     const FString Body = FString::Printf(
         TEXT("api_key=%s&%s=%s"),
-        *UrlEncodeStrict(*FAPIKey),
+        *UrlEncodeStrict(*ZeroPayModIO::GetApiKey()),
         *FormUrlEncode(TEXT("email")),
         *FormUrlEncode(Email)
     );

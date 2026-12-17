@@ -12,3 +12,4 @@ Plugins/EOSIntegrationKit/Source/ThirdParty/EIKSDK/Tools/** filter=lfs diff=lfs 
 Plugins/MetaXRPlatform/Source/Thirdparty/**/*.dll filter=lfs diff=lfs merge=lfs -text
 Plugins/MetaXRPlatform/Source/Thirdparty/**/*.lib filter=lfs diff=lfs merge=lfs -text
 Plugins/MetaXRPlatform/Source/Thirdparty/**/*.so filter=lfs diff=lfs merge=lfs -text
+Tools/Credentials/pre-commit eol=lf

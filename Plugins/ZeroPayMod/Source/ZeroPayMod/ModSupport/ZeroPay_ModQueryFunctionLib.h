@@ -98,7 +98,7 @@ public:
 
 		FString FullURL = FString::Printf(
 			TEXT("https://g-%s.modapi.io/v1/games/%s/mods?api_key=%s&%s"),
-			*FGameID, *FGameID, *FAPIKey, *FString::Join(QueryParams, TEXT("&")));
+			*FGameID, *FGameID, *ZeroPayModIO::GetApiKey(), *FString::Join(QueryParams, TEXT("&")));
 
 		TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = Http->CreateRequest();
 		Request->SetURL(FullURL);

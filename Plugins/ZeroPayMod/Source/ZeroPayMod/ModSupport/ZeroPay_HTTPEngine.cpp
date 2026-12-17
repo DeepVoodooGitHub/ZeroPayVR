@@ -115,7 +115,7 @@ void UZeroPayModAsync_GetModioFile::StartModioGetFilesRequest(int64 ModID, FModi
             }
         });
 
-    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/files?api_key=%s&_limit=1"), *FGameID, *FGameID, ModID, *FAPIKey);
+    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/files?api_key=%s&_limit=1"), *FGameID, *FGameID, ModID, *ZeroPayModIO::GetApiKey());
     Request->SetURL(URL);
     switch (Platform)
     {
@@ -268,7 +268,7 @@ void UZeroPayModAsync_GetModioModInfo::StartModioGetModInfoRequest(int64 ModID)
             }
         });
 
-    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/?api_key=%s&_limit=1"), *FGameID, *FGameID, ModID, *FAPIKey);
+    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/?api_key=%s&_limit=1"), *FGameID, *FGameID, ModID, *ZeroPayModIO::GetApiKey());
     Request->SetURL(URL);
 
     Request->SetVerb("GET");

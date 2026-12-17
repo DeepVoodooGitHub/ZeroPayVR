@@ -30,3 +30,21 @@ Design/Meshes/Characters/Insurgent_Mk2_r1.blend
 # Meta XR Platform plugin: kept out of the repository until the Meta Platform Technologies SDK licence is cleared
 # for repository storage. Restore it from the local backup - see Docs/UE5.9_Migration_ThirdParty.md
 /Plugins/MetaXRPlatform/
+
+# --- Local credentials (2026-12-16; see Docs/Credentials.md). Never commit these. ---
+# Player-client credentials (staged into every package), trusted-server credentials (dedicated server packages only)
+# and build-machine-only settings (Android release signing, Android File Server token).
+/Config/GeneratedEngine.ini
+/Config/Generated*.ini
+/Config/*/Generated*.ini
+/Config/DedicatedServer*.ini
+/Config/User*.ini
+/Config/*/User*.ini
+# Signing keys and key material, anywhere in the tree
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pepk
+*.pem.key
+/Secrets/
