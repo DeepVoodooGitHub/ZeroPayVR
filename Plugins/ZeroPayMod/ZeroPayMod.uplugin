@@ -39,6 +39,10 @@
 			"Enabled": true
 		},
 		{
+			"Name": "VoiceChat",
+			"Enabled": true
+		},
+		{
 			"Name": "ZeroPayEditorButtonsPlugin",
 			"Enabled": true,
 			"TargetAllowList": [

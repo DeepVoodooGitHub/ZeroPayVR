@@ -224,6 +224,16 @@ FString UEVIK_Functions::LoggedInUser(const UObject* WorldContextObject)
 
 void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FString ClientIP, const FEIKRoomTokenResultDelegate& Result)
 {
+// ZeroPay: the client-side room token path is disabled. It needs a privileged voice client secret in every player
+// build. Tokens are now issued only by the dedicated server (ZeroPayMod UZeroPay_VoiceTokenService /
+// UZeroPay_VoiceAuthComponent). The original token logging has also been removed. See Docs/UnrealEngine_Customisations.md.
+#ifndef ZEROPAY_ALLOW_CLIENT_VOICE_ROOM_TOKEN
+#define ZEROPAY_ALLOW_CLIENT_VOICE_ROOM_TOKEN 0
+#endif
+#if !ZEROPAY_ALLOW_CLIENT_VOICE_ROOM_TOKEN
+	UE_LOG(LogTemp, Error, TEXT("[EVIK] EOSRoomToken is disabled in ZeroPay: voice room tokens are issued only by the dedicated server."));
+	Result.ExecuteIfBound(false, "Error");
+#else
     FString ProductId, SandboxId, DeploymentId, ClientId, ClientSecret, EncryptionKey;
 	const UEIKSettings* EIKSettings = GetMutableDefault<UEIKSettings>();
 	if(!EIKSettings || EIKSettings->VoiceArtifactName.IsEmpty())
@@ -276,7 +286,6 @@ void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FS
 
     HttpRequest->OnProcessRequestComplete().BindLambda([=](FHttpRequestPtr RequestPtr, FHttpResponsePtr ResponsePtr, bool bConnectedSuccessfully)
     {
-    	UE_LOG(LogTemp, Warning, TEXT("Response -> %s"), *ResponsePtr->GetContentAsString());
         FString AccessTokenString;
         TSharedPtr<FJsonObject> JsonObject;
 
@@ -309,7 +318,6 @@ void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FS
 
 			RoomTokenRequest->OnProcessRequestComplete().BindLambda([=](FHttpRequestPtr HttpRequestPtr, FHttpResponsePtr HttpResponsePtr, bool bConnectedSuccessfully)
 			{
-				UE_LOG(LogTemp, Warning, TEXT("Response -> %s"), *HttpResponsePtr->GetContentAsString());
 				FString TokenString, ClientBaseUrlString;
 
 				if (bConnectedSuccessfully)
@@ -324,7 +332,6 @@ void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FS
 						if (ParticipantsObject)
 						{
 							ClientBaseUrlString = ClientBaseUrlObject->AsString();
-							UE_LOG(LogTemp, Warning, TEXT("ClientUrl -> %s"), *ClientBaseUrlString);
 							TArray<TSharedPtr<FJsonValue>> ParticipantsArray = ParticipantsObject->AsArray();
 
 							for (const auto& Element : ParticipantsArray)
@@ -334,7 +341,6 @@ void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FS
 
 								auto& Object = Element->AsObject();
 								TokenString = Object->TryGetField(TEXT("token"))->AsString();
-								UE_LOG(LogTemp, Warning, TEXT("Token -> %s"), *TokenString);
 							}
 						}
 					}
@@ -374,6 +380,7 @@ void UEVIK_Functions::EOSRoomToken(FString VoiceRoomName, FString PlayerName, FS
     });
 
     HttpRequest->ProcessRequest();
+#endif // ZEROPAY_ALLOW_CLIENT_VOICE_ROOM_TOKEN
 }
 
 void UEVIK_Functions::JoinEOSRoom(const UObject* WorldContextObject, FString VoiceRoomName, FString ChannelCredentialsJson,bool bEnableEcho, const FEIKResultDelegate& Result)

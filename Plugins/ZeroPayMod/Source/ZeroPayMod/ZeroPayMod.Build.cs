@@ -79,7 +79,13 @@ public class ZeroPayMod : ModuleRules
 				"PakFile",
                 "PhysicsCore",
                 "HTTP",
-                "XmlParser"
+                "XmlParser",
+                // Dedicated-server voice token service (Voice/): EOS SDK, EIK platform handle and settings, VoiceChat.
+                "EIKSDK",
+                "EIKShared",
+                "EOSIntegrationKit",
+                "VoiceChat",
+                "CoreOnline"
             }
             );
 

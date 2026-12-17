@@ -849,13 +849,13 @@ void FEIKSDKManager::LogAuthInfo(const EOS_HPlatform Platform, const EOS_EpicAcc
 		UE_LOG_EOSSDK_INFO("App=%s", UTF8_TO_TCHAR(AuthToken->App));
 		UE_LOG_EOSSDK_INFO("ClientId=%s", UTF8_TO_TCHAR(AuthToken->ClientId));
 #if !UE_BUILD_SHIPPING
-		UE_LOG_EOSSDK_INFO("AccessToken=%s", UTF8_TO_TCHAR(AuthToken->AccessToken));
+		UE_LOG_EOSSDK_INFO("AccessToken=<redacted>"); // ZeroPay: never log tokens (Docs/UnrealEngine_Customisations.md)
 #endif // !UE_BUILD_SHIPPING
 		UE_LOG_EOSSDK_INFO("ExpiresIn=%f", AuthToken->ExpiresIn);
 		UE_LOG_EOSSDK_INFO("ExpiresAt=%s", UTF8_TO_TCHAR(AuthToken->ExpiresAt));
 		UE_LOG_EOSSDK_INFO("AuthType=%s", EIK_LexToString(AuthToken->AuthType));
 #if !UE_BUILD_SHIPPING
-		UE_LOG_EOSSDK_INFO("RefreshToken=%s", UTF8_TO_TCHAR(AuthToken->RefreshToken));
+		UE_LOG_EOSSDK_INFO("RefreshToken=<redacted>"); // ZeroPay: never log tokens
 #endif // !UE_BUILD_SHIPPING
 		UE_LOG_EOSSDK_INFO("RefreshExpiresIn=%f", AuthToken->RefreshExpiresIn);
 		UE_LOG_EOSSDK_INFO("RefreshExpiresAt=%s", UTF8_TO_TCHAR(AuthToken->RefreshExpiresAt));
@@ -877,7 +877,7 @@ void FEIKSDKManager::LogAuthInfo(const EOS_HPlatform Platform, const EOS_EpicAcc
 	Result = EOS_Auth_CopyIdToken(AuthHandle, &CopyIdTokenOptions, &IdToken);
 	if (Result == EOS_EResult::EOS_Success)
 	{
-		UE_LOG_EOSSDK_INFO("IdToken=%s", UTF8_TO_TCHAR(IdToken->JsonWebToken));
+		UE_LOG_EOSSDK_INFO("IdToken=<redacted>"); // ZeroPay: never log tokens
 		EOS_Auth_IdToken_Release(IdToken);
 	}
 	else
@@ -1027,7 +1027,7 @@ void FEIKSDKManager::LogConnectInfo(const EOS_HPlatform Platform, const EOS_Prod
 	Result = EOS_Connect_CopyIdToken(ConnectHandle, &CopyIdTokenOptions, &IdToken);
 	if (Result == EOS_EResult::EOS_Success)
 	{
-		UE_LOG_EOSSDK_INFO("IdToken=%s", UTF8_TO_TCHAR(IdToken->JsonWebToken));
+		UE_LOG_EOSSDK_INFO("IdToken=<redacted>"); // ZeroPay: never log tokens
 		EOS_Connect_IdToken_Release(IdToken);
 	}
 	else
