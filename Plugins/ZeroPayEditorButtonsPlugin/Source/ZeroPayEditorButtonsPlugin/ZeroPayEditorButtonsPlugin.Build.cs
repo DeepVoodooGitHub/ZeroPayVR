@@ -71,7 +71,9 @@ public class ZeroPayEditorButtonsPlugin : ModuleRules
                 "ContentBrowser",
 				"EditorSubsystem",
                 "EditorScriptingUtilities",
-                "GPULightmass"
+                "GPULightmass",
+                "Json",      // ZeroPay: UGC packaging state file (ZeroPayModPackaging.cpp)
+                "PakFile"    // ZeroPay: basic check of the generated UGC pak (ZeroPayModPackaging.cpp)
 				// ... add private dependencies that you statically link with here ...	
 			}
             );

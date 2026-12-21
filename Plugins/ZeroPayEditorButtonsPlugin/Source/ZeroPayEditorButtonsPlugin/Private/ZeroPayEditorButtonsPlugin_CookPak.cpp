@@ -27,6 +27,9 @@
 #include <windows.h>
 #include "Windows/HideWindowsPlatformTypes.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "ZeroPayModPackaging.h"
+#include "HAL/PlatformFileManager.h"
+#include "Misc/FileHelper.h"
 
 /**************************************************** COOKING LOGIC ****************************************************/
 
@@ -38,41 +41,47 @@ UZeroPayEditorCookPakOperationHandle* FZeroPayEditorButtonsPluginModule::CookAnd
 	Async(EAsyncExecution::Thread, [this, dataAsset]()
 		{
 			EUGCCookMode CookDepth = dataAsset->Definition.CookDepth;
+			const bool bPackWindows = (CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::PCVR_Only_WARNING);
+			const bool bPackAndroid = (CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::Q3_Only_WARNING);
+			const bool bPackLinuxServer = (CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::PCVR_Only_WARNING);
+
+			/* ZeroPay: start a new packaging operation. This invalidates every previous pak/zip (all platforms) so that nothing
+			   from an earlier or failed run can be zipped or uploaded (see ZeroPayModPackaging.h). */
+			TArray<FString> RequestedPlatforms;
+			if (bPackWindows)     RequestedPlatforms.Add(TEXT("Windows"));
+			if (bPackAndroid)     RequestedPlatforms.Add(TEXT("Android"));
+			if (bPackLinuxServer) RequestedPlatforms.Add(TEXT("LinuxServer"));
+
+			FString PackagingError;
+			if (!ZeroPayModPackaging::BeginOperation(dataAsset->Definition.UGCID, RequestedPlatforms, PackagingError))
+			{
+				UE_LOG(LogTemp, Error, TEXT("ZeroPay mod packaging could not start: %s"), *PackagingError);
+				LastMessage = ">>> ERROR : " + PackagingError;
+				bAbortOperation = true;
+			}
 
 			/* >>> Pack PCVR <<< */
-			if ((CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::PCVR_Only_WARNING))
+			if (!bAbortOperation && bPackWindows)
 				if (!CookAndPackWindows(dataAsset))
 					bAbortOperation = true;
 
-			/* Aborted? */
-			if (bAbortOperation)
-			{
-				// Simulate some logic, then notify later
-				AsyncTask(ENamedThreads::GameThread, [this, dataAsset]()
-					{
-						CookPakHandle->OnCompleted.Broadcast(false, dataAsset->Definition.UGCID);
-					});
-				return;
-			}
 			/* >>> Pack Quest 3 <<< */
-			if ((CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::Q3_Only_WARNING))
+			if (!bAbortOperation && bPackAndroid)
 				if (!CookAndPackAndroid(dataAsset))
 					bAbortOperation = true;
 
-			/* Aborted? */
-			if (bAbortOperation)
-			{
-				// Simulate some logic, then notify later
-				AsyncTask(ENamedThreads::GameThread, [this, dataAsset]()
-					{
-						CookPakHandle->OnCompleted.Broadcast(false, dataAsset->Definition.UGCID);
-					});
-				return;
-			}
 			/* >>> Pack Linux Server <<< */
-			if ((CookDepth == EUGCCookMode::Normal) || (CookDepth == EUGCCookMode::PCVR_Only_WARNING))
+			if (!bAbortOperation && bPackLinuxServer)
 				if (!CookAndPackLinuxServer(dataAsset))
 					bAbortOperation = true;
+
+			/* ZeroPay: zip/upload are only allowed when every requested platform was packed and validated. */
+			if (!ZeroPayModPackaging::CompleteOperation(!bAbortOperation, PackagingError) && !bAbortOperation)
+			{
+				UE_LOG(LogTemp, Error, TEXT("ZeroPay mod packaging could not be completed: %s"), *PackagingError);
+				LastMessage = ">>> ERROR : " + PackagingError;
+				bAbortOperation = true;
+			}
 
 			/* All Good! */
 			if (!bAbortOperation)
@@ -81,10 +90,10 @@ UZeroPayEditorCookPakOperationHandle* FZeroPayEditorButtonsPluginModule::CookAnd
 			UpdateModManagementUIProgressField();
 			FPlatformProcess::Sleep(1.0f);
 
-			// Simulate some logic, then notify later
-			AsyncTask(ENamedThreads::GameThread, [this, dataAsset]()
+			const bool bSucceeded = !bAbortOperation;
+			AsyncTask(ENamedThreads::GameThread, [this, dataAsset, bSucceeded]()
 				{
-					CookPakHandle->OnCompleted.Broadcast(!bAbortOperation, dataAsset->Definition.UGCID);
+					CookPakHandle->OnCompleted.Broadcast(bSucceeded, dataAsset->Definition.UGCID);
 				});
 		});
 
@@ -145,6 +154,7 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackWindows(UZeroPayMod_Definitio
 	// Iterate all assets
 	FString generatedPakListLine;
 	int nTotalFiles = 0;
+	int nUGCFiles = 0; // ZeroPay
 	for (int32 Index = 0; Index != AssetFiles.Num(); ++Index)
 	{
 		/* Make sure it's a filetype we care about.. */
@@ -175,9 +185,22 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackWindows(UZeroPayMod_Definitio
 			}
 
 			if (!bIgnoreGameAsset)
+			{
 				generatedPakListLine += "\"" + realignedFilePath + "\"   \"" + realignedrelativePakFilePath + "\" \n";
+				nUGCFiles++; // ZeroPay: files that really belong to this mod (empty-mod-pak guard)
+			}
 			nTotalFiles++;
 		}
+	}
+
+	// ZeroPay: empty-mod-pak guard. If the cook produced no files under ZeroPayMods/UGC<ID> (for example because
+	// /Game/ZeroPayMods was still excluded by DirectoriesToNeverCook) do not build a pak that holds only the asset registry.
+	if (nUGCFiles <= 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod cook (Windows): no cooked files found under ZeroPayMods/UGC%s in %s. Pak not created."), *UGCID, *ProjectCookedPath_Windows);
+		LastMessage = ">>> ERROR : Windows cook produced no mod content (0 files for this UGC ID). Pak not created, see 'Output Log'.";
+		UpdateModManagementUIProgressField();
+		return false;
 	}
 
 	/* Asset registry */
@@ -203,9 +226,18 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackWindows(UZeroPayMod_Definitio
 	LastMessage = FString::Printf(TEXT("[3/9] Packing PCVR content (%d assets)..."), nTotalFiles);
 	UpdateModManagementUIProgressField();
 
-	if (!ExecutePakShellCmd("Windows", CookedPakLocation_Windows, CookedPakListFilePath))
+	/* ZeroPay: UnrealPak runs directly (real exit code) into a staging folder; the pak is checked before it replaces
+	   CookedPakLocation_Windows (see ZeroPayModPackaging.h). */
+	ZeroPayModPackaging::FModPakRequest PakRequest;
+	PakRequest.PlatformFolder = TEXT("Windows");
+	PakRequest.CookPlatform = TEXT("Windows");
+	PakRequest.UGCID = UGCID;
+	PakRequest.PakListPath = CookedPakListFilePath;
+	FString PakError;
+	if (!ZeroPayModPackaging::CreateModPak(PakRequest, PakError))
 	{
-		LastMessage = ">>> ERROR : Windows Pak failed, see 'output log'";
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod pak (Windows) failed: %s"), *PakError);
+		LastMessage = FString(TEXT(">>> ERROR : Windows Pak failed: ")) + PakError;
 		UpdateModManagementUIProgressField();
 		return false;
 	}
@@ -267,6 +299,7 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackAndroid(UZeroPayMod_Definitio
 	// Iterate all assets
 	FString generatedPakListLine;
 	int nTotalFiles = 0;
+	int nUGCFiles = 0; // ZeroPay
 	for (int32 Index = 0; Index != AssetFiles.Num(); ++Index)
 	{
 		/* Make sure it's a filetype we care about.. */
@@ -296,9 +329,22 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackAndroid(UZeroPayMod_Definitio
 			}
 
 			if (!bIgnoreGameAsset)
+			{
 				generatedPakListLine += "\"" + realignedFilePath + "\"   \"" + realignedrelativePakFilePath + "\" \n";
+				nUGCFiles++; // ZeroPay: files that really belong to this mod (empty-mod-pak guard)
+			}
 			nTotalFiles++;
 		}
+	}
+
+	// ZeroPay: empty-mod-pak guard. If the cook produced no files under ZeroPayMods/UGC<ID> (for example because
+	// /Game/ZeroPayMods was still excluded by DirectoriesToNeverCook) do not build a pak that holds only the asset registry.
+	if (nUGCFiles <= 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod cook (Android): no cooked files found under ZeroPayMods/UGC%s in %s. Pak not created."), *UGCID, *ProjectCookedPath_Android);
+		LastMessage = ">>> ERROR : Android cook produced no mod content (0 files for this UGC ID). Pak not created, see 'Output Log'.";
+		UpdateModManagementUIProgressField();
+		return false;
 	}
 
 	/* Asset registry */
@@ -320,9 +366,18 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackAndroid(UZeroPayMod_Definitio
 	LastMessage = FString::Printf(TEXT("[6/9] Packing Quest3/Android content (%d assets)..."), nTotalFiles);
 	UpdateModManagementUIProgressField();
 
-	if (!ExecutePakShellCmd("Android_ASTC", CookedPakLocation_Android, CookedPakListFilePath))
+	/* ZeroPay: UnrealPak runs directly (real exit code) into a staging folder; the pak is checked before it replaces
+	   CookedPakLocation_Android (see ZeroPayModPackaging.h). */
+	ZeroPayModPackaging::FModPakRequest PakRequest;
+	PakRequest.PlatformFolder = TEXT("Android");
+	PakRequest.CookPlatform = TEXT("Android_ASTC");
+	PakRequest.UGCID = UGCID;
+	PakRequest.PakListPath = CookedPakListFilePath;
+	FString PakError;
+	if (!ZeroPayModPackaging::CreateModPak(PakRequest, PakError))
 	{
-		LastMessage = ">>> ERROR : Android Pak failed, see 'output log'";
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod pak (Android) failed: %s"), *PakError);
+		LastMessage = FString(TEXT(">>> ERROR : Android Pak failed: ")) + PakError;
 		UpdateModManagementUIProgressField();
 		return false;
 	}
@@ -406,6 +461,7 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackLinuxServer(UZeroPayMod_Defin
 	// Iterate all assets
 	FString generatedPakListLine;
 	int nTotalFiles = 0;
+	int nUGCFiles = 0; // ZeroPay
 	for (int32 Index = 0; Index != AssetFiles.Num(); ++Index)
 	{
 		/* Make sure it's a filetype we care about.. */
@@ -435,9 +491,22 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackLinuxServer(UZeroPayMod_Defin
 			}
 
 			if (!bIgnoreGameAsset)
+			{
 				generatedPakListLine += "\"" + realignedFilePath + "\"   \"" + realignedrelativePakFilePath + "\" \n";
+				nUGCFiles++; // ZeroPay: files that really belong to this mod (empty-mod-pak guard)
+			}
 			nTotalFiles++;
 		}
+	}
+
+	// ZeroPay: empty-mod-pak guard. If the cook produced no files under ZeroPayMods/UGC<ID> (for example because
+	// /Game/ZeroPayMods was still excluded by DirectoriesToNeverCook) do not build a pak that holds only the asset registry.
+	if (nUGCFiles <= 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod cook (LinuxServer): no cooked files found under ZeroPayMods/UGC%s in %s. Pak not created."), *UGCID, *ProjectCookedPath_LinuxServer);
+		LastMessage = ">>> ERROR : LinuxServer cook produced no mod content (0 files for this UGC ID). Pak not created, see 'Output Log'.";
+		UpdateModManagementUIProgressField();
+		return false;
 	}
 
 	/* Asset registry */
@@ -459,9 +528,18 @@ bool FZeroPayEditorButtonsPluginModule::CookAndPackLinuxServer(UZeroPayMod_Defin
 	LastMessage = FString::Printf(TEXT("[9/9] Packing LinuxServer content (%d assets)..."), nTotalFiles);
 	UpdateModManagementUIProgressField();
 
-	if (!ExecutePakShellCmd("LinuxServer", CookedPakLocation_LinuxServer, CookedPakListFilePath))
+	/* ZeroPay: UnrealPak runs directly (real exit code) into a staging folder; the pak is checked before it replaces
+	   CookedPakLocation_LinuxServer (see ZeroPayModPackaging.h). */
+	ZeroPayModPackaging::FModPakRequest PakRequest;
+	PakRequest.PlatformFolder = TEXT("LinuxServer");
+	PakRequest.CookPlatform = TEXT("LinuxServer");
+	PakRequest.UGCID = UGCID;
+	PakRequest.PakListPath = CookedPakListFilePath;
+	FString PakError;
+	if (!ZeroPayModPackaging::CreateModPak(PakRequest, PakError))
 	{
-		LastMessage = ">>> ERROR >> ERROR > ERROR - LinuxServer PAKing failed. The log's have been copied to the 'output window', please view for more information.";
+		UE_LOG(LogTemp, Error, TEXT("ZeroPay mod pak (LinuxServer) failed: %s"), *PakError);
+		LastMessage = FString(TEXT(">>> ERROR : LinuxServer Pak failed: ")) + PakError;
 		UpdateModManagementUIProgressField();
 		return false;
 	}
@@ -519,13 +597,21 @@ bool FZeroPayEditorButtonsPluginModule::ExecuteCookShellCmd(FString Platform, FS
 	}
 
 
+	// ZeroPay (UE 5.9): Config/DefaultGame.ini lists /Game/ZeroPayMods in DirectoriesToNeverCook so that base game and
+	// dedicated server builds never ship UGC content. The UE 5.9 cooker also drops never-cook packages that are requested
+	// explicitly with -map=, so a mod cook would silently produce no mod content. Remove that one entry for this cook
+	// process only (array-removal "-Key=Value" ini override); DefaultGame.ini itself is not changed. The quotes must stay
+	// backslash-escaped so the value matches (Path="/Game/ZeroPayMods") exactly.
+	const FString UGCNeverCookOverride = TEXT("-ini:Game:[/Script/UnrealEd.ProjectPackagingSettings]:-DirectoriesToNeverCook=(Path=\\\"/Game/ZeroPayMods\\\")");
+
 	// The full quoted command passed to /k (entire command in one quoted string)
 	FString CommandToRun = FString::Printf(
-		TEXT("\"%s\" \"%s\" -run=cook -targetplatform=%s -SkipCookingEditorOnlyData -versioned -map=%s -NeverCookDir=/Game/KJMod %s %s"),
+		TEXT("\"%s\" \"%s\" -run=cook -targetplatform=%s -SkipCookingEditorOnlyData -versioned -map=%s -NeverCookDir=/Game/KJMod %s %s %s"),
 		*EditorExePath,  // e.g. X:/UE5-Rel/Engine/Binaries/Win64/UnrealEditor.exe
 		*ProjectPath,    // e.g. I:/GameDev/ZeroPayVR/ZeroPayVR.uproject
 		*Platform,
 		*MapPath,
+		*UGCNeverCookOverride,
 		*NeverCookDir,
 		*AlwaysCookArgs
 	);
@@ -720,98 +806,6 @@ bool FZeroPayEditorButtonsPluginModule::ReadNextLineFromPipe(HANDLE PipeHandle, 
 	}
 
 	return false; // Still no full line
-}
-
-bool FZeroPayEditorButtonsPluginModule::ExecutePakShellCmd(FString Platform, FString CookedPakLocation_Windows, FString CookedPakListFilePath)
-{
-	FString CmdExe = TEXT("cmd.exe");
-
-	FString EditorExePath = *FPaths::ConvertRelativePathToFull(FPaths::RootDir());
-	EditorExePath += "Engine/Binaries/Win64/UnrealPak.exe";
-
-	FString ProjectPath = *FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
-
-	// The full quoted command passed to /k (entire command in one quoted string)
-	FString CommandToRun = FString::Printf(
-		TEXT("\"%s\" \"%s\" -create=\"%s\" -platform=%s -UTF8Output -multiprocess -patchpaddingalign=4096 -alignformemorymapping=4096"),
-		*EditorExePath,
-		*CookedPakLocation_Windows,  
-		*CookedPakListFilePath,    
-		*Platform
-	);
-
-	// Arguments to cmd.exe: /k "full command in quotes"
-	FString CmdArgs = FString::Printf(TEXT("/k \"%s\""), *CommandToRun);
-
-	UE_LOG(LogTemp, Display, TEXT("Pak Shell CommandArgs -- %s"), *CmdArgs);
-
-	// Stdio pipe
-	void* ReadPipe = nullptr;
-	void* WritePipe = nullptr;
-	FPlatformProcess::CreatePipe(ReadPipe, WritePipe);
-
-	// Now launch the process
-	FProcHandle CmdHandle = FPlatformProcess::CreateProc(
-		*CmdExe,
-		*CmdArgs,
-		true,   // bLaunchDetached
-		false,  // bLaunchHidden
-		false,  // bLaunchReallyHidden
-		nullptr,
-		0,
-		nullptr,
-		WritePipe,
-		ReadPipe
-	);
-
-	if (CmdHandle.IsValid())
-	{
-		// Wait until the process exits
-		FString Output;
-
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("              >>>    ZeroPayVR Mod - PAKing information    <<<                  "))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-		UE_LOG(LogTemp, Display, TEXT("--------------------------------------------------------------------------------"))
-
-		while (FPlatformProcess::IsProcRunning(CmdHandle))
-		{
-			Output = FPlatformProcess::ReadPipe(ReadPipe);
-			UE_LOG(LogTemp, Display, TEXT("%s"), *Output)
-			FPlatformProcess::Sleep(0.01f); // allow buffer to fill
-		}
-		/* Final line */
-		FPlatformProcess::Sleep(1.0f); // allow buffer to fill
-		Output = FPlatformProcess::ReadPipe(ReadPipe);
-		UE_LOG(LogTemp, Display, TEXT("%s"), *Output)
-
-		FPlatformProcess::ClosePipe(ReadPipe, WritePipe);
-
-		// Optionally, get the return code
-		int32 ExecReturnCode = 0;
-		FPlatformProcess::GetProcReturnCode(CmdHandle, &ExecReturnCode);
-		UE_LOG(LogTemp, Log, TEXT("Process exited with code %d"), ExecReturnCode);
-
-		// Clean up
-		FPlatformProcess::CloseProc(CmdHandle);
-
-		if (ExecReturnCode != 0)
-			return false;
-		else
-			return true;
-	}
-	else
-	{
-		UE_LOG(LogTemp, Error, TEXT("Failed to launch process."));
-		return false;
-	}
-
-	return false;
 }
 
 FString FZeroPayEditorButtonsPluginModule::FormatDataRateResponse(int64 BytesPerSecond)

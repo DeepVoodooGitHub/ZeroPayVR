@@ -1,6 +1,7 @@
 #include "ZeroPay_ModUploadFunctionLib.h"
 
 #include "HttpModule.h"
+#include "Containers/Ticker.h" // FTSTicker (was only reachable through unity builds)
 #include "Interfaces/IHttpRequest.h"
 #include "Interfaces/IHttpResponse.h"
 #include "HAL/FileManager.h"
@@ -12,6 +13,9 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "ModSupport/ZeroPay_ModGlobal.h"
+#if WITH_EDITOR
+#include "ZeroPayModPackaging.h" // ZeroPay: upload gate for validated UGC packages
+#endif
 
 // -------------------- Function Library Entry --------------------
 UZeroPay_MultipartUploadTask* UZeroPay_MultipartUploadFunctionLib::UploadPakModFile(FModioPlatform InPlatform, int64 InModID, const FString& InAccessToken, const FString& InVersion, const FString& InChangelog, int64 ChunkSizeBytes, int32 PollSeconds, int32 PollMaxAttempts)
@@ -91,6 +95,19 @@ void UZeroPay_MultipartUploadTask::StartUpload()
         RemoveFromRoot();
         return;
     }
+
+#if WITH_EDITOR
+    // ZeroPay: upload only the zip created from the pak validated by the last successful packaging operation (every
+    // requested platform succeeded) and only to the mod it was packaged for (ZeroPayModPackaging.h).
+    FString GateError;
+    if (!ZeroPayModPackaging::CheckZipReadyForUpload(PlatformDir, ModID, GateError))
+    {
+        UE_LOG(LogTemp, Error, TEXT("ZeroPay mod upload refused (%s): %s"), *PlatformDir, *GateError);
+        OnFailure.Broadcast(FString::Printf(TEXT("Upload refused: %s"), *GateError));
+        RemoveFromRoot();
+        return;
+    }
+#endif
 
     if (!FFileHelper::LoadFileToArray(FileData, *PakPath))
     {

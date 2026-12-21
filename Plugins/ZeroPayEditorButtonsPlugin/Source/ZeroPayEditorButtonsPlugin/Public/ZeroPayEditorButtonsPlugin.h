@@ -20,6 +20,7 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #include "GPULightmassModule.h"
 #include "GPUlightMassSettings.h"
+#include "TimerManager.h"                /* FTimerDelegate (was only reachable through unity builds) */
 
 #include "ZeroPayEditor_ReducerTypes.h"          /* FReducerResults, FReducerRuntimeSettings, FFoundAssetInformation */
 #include "ZeroPayEditor_ReducerSettingsAsset.h"  /* UZeroPayEditor_ReducerSettingsAsset and all settings structs */
@@ -174,7 +175,7 @@ private:
 
 	bool ExecuteCookShellCmd(FString Platform, FString UGCID, FString MapName, FString NeverCookMapName, const TArray<FString>& AlwaysCookDirs);
 	bool ReadNextLineFromPipe(HANDLE PipeHandle, FString& OutLine, FString& Remainder);
-	bool ExecutePakShellCmd(FString Platform, FString CookedPakLocation_Windows, FString CookedPakListFilePath);
+	/* ZeroPay: pak creation/validation moved to ZeroPayModPackaging::CreateValidatedModPak (UnrealPak run directly). */
 
 	void UpdateModManagementUIProgressField();
 

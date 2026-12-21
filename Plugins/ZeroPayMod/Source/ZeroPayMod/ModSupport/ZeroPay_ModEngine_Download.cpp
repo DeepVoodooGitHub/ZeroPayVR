@@ -3,6 +3,10 @@
 #include "HAL/PlatformProcess.h"
 #include "Async/Async.h"
 #include "miniz_cpp.hpp"
+#include "HAL/FileManager.h"
+#if WITH_EDITOR
+#include "ZeroPayModPackaging.h" // ZeroPay: zip gate for validated UGC paks
+#endif
 
 #if PLATFORM_LINUX
 /* Linux implementation*/
@@ -197,9 +201,35 @@ void UZeroPay_ModEngine::MakePlatformPakZip(FModioPlatform Platform, FOnZipCompl
                 return;
             }
 
+#if WITH_EDITOR
+            // ZeroPay: only zip a pak produced by the last successful Cook & Pack (all requested platforms succeeded), so a
+            // stale pak from an earlier or failed run can never be zipped (ZeroPayModPackaging.h).
+            FString GateError;
+            if (!ZeroPayModPackaging::CheckPakReadyForZip(PlatformStr, GateError))
+            {
+                UE_LOG(LogTemp, Error, TEXT("ZeroPay mod zip refused (%s): %s"), *PlatformStr, *GateError);
+                AsyncTask(ENamedThreads::GameThread, [OnComplete, GateError]() {
+                    OnComplete.ExecuteIfBound(false, GateError);
+                    });
+                return;
+            }
+#endif
+
             miniz_cpp::zip_file Zip;
             Zip.write(TCHAR_TO_UTF8(*PakPath), TCHAR_TO_UTF8(*(PlatformStr + TEXT(".pak"))));
             Zip.save(TCHAR_TO_UTF8(*ZipPath));
+
+#if WITH_EDITOR
+            if (IFileManager::Get().FileSize(*ZipPath) <= 0)
+            {
+                const FString ZipError = FString::Printf(TEXT("Could not write %s."), *ZipPath);
+                UE_LOG(LogTemp, Error, TEXT("ZeroPay mod zip failed: %s"), *ZipError);
+                AsyncTask(ENamedThreads::GameThread, [OnComplete, ZipError]() {
+                    OnComplete.ExecuteIfBound(false, ZipError);
+                    });
+                return;
+            }
+#endif
 
             AsyncTask(ENamedThreads::GameThread, [OnComplete, ZipPath]() {
                 OnComplete.ExecuteIfBound(true, ZipPath);
