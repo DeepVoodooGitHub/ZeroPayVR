@@ -19,3 +19,5 @@ TODO
 + Arisaka mag can be grabbed
 
 + Server download 1 main mod (out of 3) in dependancies returned "Modio Engine was already in progress"
++ An invalid (probably sized) imagine gives a poor result from CreateMod
++ A UGC can be created where the level's aren't packed (may be game project / editor only)
