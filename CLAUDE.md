@@ -53,8 +53,31 @@ audit work, read `Docs/UE5.9_Migration_ProjectRules.md`. The details live there;
 - `Plugins/EOSIntegrationKit` carries ZeroPay crash guards (voice `Objects` array, `GetUserUniqueID`,
   `FindSessionByID`). Re-apply them on any EIK upgrade. Details: `Docs/UnrealEngine_Customisations.md`.
 - UGC mods cooked with UE 5.5 must be recooked with UE 5.9 before redistribution.
-- Never modify the engine (`X:\UE5.9`, clean `5.9.0-release`). Every engine or third-party plugin customisation, past
+- Never modify the engine (`X:\UE5.9`, `5.9.0-release`). Every engine or third-party plugin customisation, past
   and present, is recorded in `Docs/UnrealEngine_Customisations.md`; keep it up to date.
+  Approved exceptions (patch and restore procedures in that doc, §2a; keep all three applied and review them on every
+  engine upgrade): **E59-1** (inline shader map identity fix in `MaterialShader.cpp`, approved 2026-12-17) and
+  **E59-2** (mobile lightmap UV primitive-slot fix in `Engine/Shaders/Private/LightmapData.ush`, approved 2026-12-18;
+  fixes the Quest lightmap flicker so `r.MeshDrawCommands.UseCachedCommands` stays at its default 1). Any other engine
+  modification still needs the user's explicit approval.
+  **E59-4** (approved 2026-12-21, retained) makes the mobile custom resolve (tonemap subpass) render pass
+  Vulkan-conformant when sample counts are mixed: `VulkanRHI/Private/VulkanRenderpass.h` only, marked `ZeroPay E59-4`.
+  It fixes real validation errors but is NOT the Quest GPU hang fix. Keep it applied and review it on every upgrade.
+  **E59-3** (temporary GPU diagnostic journal, `zp.DiagJournal`) was REMOVED on 2026-12-21 and **E59-5** was cancelled
+  before implementation. Both are archive-only (`I:\GameDev\Backups\UE59_EngineCustomisations\`,
+  evidence in `I:\GameDev\E59-3_rev3_runs\`); never re-apply either without approval. The engine must show exactly
+  three modified files: `MaterialShader.cpp`, `LightmapData.ush`, `VulkanRenderpass.h`.
+- Quest 3 GPU hang (permanent workaround, 2026-12-21): Quest 3 standalone runs at `r.MSAACount=1`, set only in
+  `Config/DefaultDeviceProfiles.ini` under `[Meta_Quest_3 DeviceProfile]`. Status: "Quest 3 GPU hang mitigated using a
+  device-specific 1x MSAA workaround. Underlying rendering defect unresolved. Re-evaluate on future Unreal Engine or
+  Quest driver upgrades." Validated 2026-12-21 for the original TDM level only (DebugMod, Der Riese and GunRange are
+  pending regression tests); the investigation is closed, so no further rendering investigation or engine change unless
+  the user asks. Never call it fixed. Never move the setting to `DefaultEngine.ini` or a parent profile, never
+  change MSAA for Windows/PCVR or other headsets, and never add code, Blueprints, console commands or command-line
+  overrides that set `r.MSAACount` on Quest. Never restore MSAA automatically on an upgrade: follow the checklist in
+  `Docs/UE5.9_Migration_TechnicalDebt.md` ("Quest 3 GPU hang"). The stencil hazard and VUID 09600 stay separate debt.
+- `bShareMaterialShaderCode=False` (`Config/DefaultGame.ini`) is a permanent UGC compatibility requirement: dynamically
+  mounted mods depend on inline shader code. Never enable shared material shader code, not even as a workaround.
 - Credentials (Docs/Credentials.md): the repository is PUBLIC. Never put a credential in a tracked file, a command
   line, a log or a chat, and never print one (fingerprints only). They live only in the git-ignored
   `Config/GeneratedEngine.ini` (player-client: staged into every package), `Config/DedicatedServerEngine.ini`

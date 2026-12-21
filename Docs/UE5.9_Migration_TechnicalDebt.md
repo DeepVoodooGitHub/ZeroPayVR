@@ -574,6 +574,25 @@ Voice regression tests (packaged; Windows PCVR, Quest 3, Linux dedicated server)
 9. Remove the server's `createRoomToken` permission (or use a wrong server secret) on a test deployment: server logs
    `HTTP 403`/`401` only, clients report voice unavailable, gameplay continues.
 
+## Quest colour fade and UGC mod cook corrections (2026-12-17) – pending manual testing
+
+* **Quest red/pink tint after every level fade-in** – fixed in `BP_ZP_PlayerController_r1` / `BP_ZP_VRCharacter_r1`
+  (leftover BeginPlay `SetHMDColor` test removed; Android `SetHMDColor` uses compositor colour scale only and restores
+  (1,1,1,1) at `FadeAmount 0`; damage feedback cannot override level-transition fades; cancelled damage restores the
+  colours). Details: `UnrealEngine_Customisations.md` §2b. Not a UE 5.9 regression (the test call dates from
+  2026-10-11).
+* **UGC mod cook produced empty mods in UE 5.9** – fixed in the ZeroPay mod pipeline (process-only never-cook override,
+  empty-mod-pak guard). Details: `UnrealEngine_Customisations.md` §2a, `UE5.9_Migration_ProjectRules.md` §4.
+* **Quest 3 lightmap flicker while moving (UE 5.9 regression)** – fixed by engine shader patch E59-2 (2026-12-18), validated
+  on Quest 3 by the user on 2026-12-18 with `r.MeshDrawCommands.UseCachedCommands=1` and no measurable performance cost.
+  Details: `UnrealEngine_Customisations.md` §2a. Still to do: Windows and Linux server packages with E59-2 (the shader
+  output there is unchanged), and recooking UGC mods with the patched engine (user).
+* **Outstanding (user):** Quest 3 runtime (no tint after fade-in; damage flash appears and clears, also when killed
+  mid-flash; travel and respawn fades), Windows desktop/PCVR fades and damage flash, Linux server deployment and joins,
+  CigarRoom planes (E59-1) on all clients, UGC recooks with the corrected pipeline and the UGC regression matrix.
+* Known limitation kept deliberately: if a fade-down arrives during the 1.25 s Quest fade-in delay, the pending delay
+  still runs the fade-in afterwards (pre-existing behaviour of `TriggerVRHeadsetFade_OWNER`, not changed).
+
 ## Deferred: listen-server sessions and voice (recorded 2026-12-17, not started)
 
 Listen-server multiplayer must keep working, but these are explicitly deferred (user decision 2026-12-17):
@@ -596,3 +615,192 @@ Listen-server multiplayer must keep working, but these are explicitly deferred (
    and revoked by us, a ZeroPay backend that issues voice tokens and verifies servers, or EOS lobby-managed voice.
    Also needed: operator registration/revocation, rate limits per operator, and audit of which server issued which
    token.
+
+## Quest 3 GPU hang (investigation CLOSED 2026-12-21; workaround validated for TDM, defect UNRESOLVED)
+
+**Status: Quest 3 GPU hang mitigated using a device-specific 1x MSAA workaround. Underlying rendering defect
+unresolved. Re-evaluate on future Unreal Engine or Quest driver upgrades.**
+
+Do not describe the hang as fixed. The cause inside the Adreno driver or Unreal's render pass is not known.
+
+**Reproduction.** Quest 3 (Adreno 740, Vulkan 1.3.295, driver 0x80345009), UE 5.9.0, Vulkan, Mobile HDR, mobile
+multiview, 4x MSAA (also 2x). The mobile `SceneColorRendering` render pass (three subpasses: base, translucency and
+depth read, inline tonemap resolve) hangs the GPU when both multisampled subpasses (0 and 1) issue no draw. One populated
+multisampled subpass is enough to stay healthy. Naturally this happens in the first scene passes after a map load,
+which contain only the tonemap draw.
+
+**Signature.** Kernel log `adreno-gen7-gmu … GPU hang detected` and `kgsl-3d0 … status 00F305A7` (once `00F795A7`),
+three or four times about 375 ms apart, then `gpu fault threshold exceeded`, an `xrWaitFrame` failure, and either a
+frozen process or `VK_ERROR_DEVICE_LOST`.
+
+**Record of the tests (evidence: `I:\GameDev\E59-3_rev3_runs\`).**
+
+| Run | Date | Setup | Result |
+|---|---|---|---|
+| Earlier sessions | 2026-12-17 to 12-19 | Travel into TDM/FAKE (UGC 5199871), DebugMod (UGC 6607338), base-game GunRange, 4x | Hang after travel. Der Riese (UGC 6055676) loaded without it. |
+| R1 | 12-20 | DebugMod travel, 4x, journal revision 3 | Hang. The failing scene pass held one draw (tonemap); base pass empty. |
+| R3 | 12-20 | DebugMod, started at 1x, then switched live to 4x | 1x healthy; 4x hung at once on an empty scene pass. |
+| R4 | 12-20 | DebugMod travel and play at 1x only | **No hang. Level displayed correctly (user-confirmed).** |
+| R5 | 12-21 | Main menu, 4x, draw isolation mask 7 (base, translucency and fog draws suppressed) | **Hang reproduced at the main menu**: no travel, UGC or multiplayer needed. Suppressing only one of the two subpasses stays healthy. |
+| V1 | 12-21 | Validation layer, original pass | Pass is invalid Vulkan (VUID 06872, 06853, resolve hazard). |
+| R6 / V2 | 12-21 | Same as R5 with E59-4 (conformant pass) | Validation clean, **hang unchanged**. |
+| R7 | 12-21 | Mask 7 without depth resolve, XR depth layer or occlusion pass | Hang unchanged. |
+| R8 | 12-21 | Normal rendering, no isolation, travel into TDM | 2x: hang on the first post-load frames. **1x: no hang, level playable (user-confirmed).** Live 1x/4x switching at the menu: no hang. |
+
+Ruled out as required conditions: the tonemap draw, occlusion queries, the depth resolve, the XR depth layer, the
+colour LUT dispatch, travel itself, UGC content, multiplayer, and the invalid mixed-sample subpass (E59-4).
+Not tested: the E59-5 variants (colour initial layout, Qualcomm shader resolve, load operations, non-transient
+attachments, guard draws, separate tonemap pass). No public report of this exact hang was found
+(`scratchpad_evidence_2026-12-21\adreno_research\report.md`).
+
+**Validation of the workaround (2026-12-21, evidence `I:\GameDev\E59-3_rev3_runs\F1_final_verification_1x\`).**
+Production-intended Quest package (APK SHA-256 `9c0f888f…0e7be8`, build-id `1026d3c3…`, no E59-3, no launch override,
+no validation layer, no isolation). Log: `Selected Device Profile: [Meta_Quest_3]`, `Pushing Device Profile CVar:
+[[r.MSAACount:4 -> 1]]`, console query `r.MSAACount = "1"  LastSetBy: DeviceProfile`.
+
+| Map | Result |
+|---|---|
+| Original, fully populated TDM (`LVL_GM_TDM_TestHarness1`, UGC 5199871, recooked and re-uploaded by the user) | **Passed** (user-confirmed; log 17:30–17:33: new pak downloaded and mounted, map loaded on a dedicated server, player spawned, no kernel GPU hang line, no Vulkan, device-lost or OpenXR error). |
+| Cut-down TDM (`LVL_FAKE_Persistent`) | Loaded twice at 17:11–17:12 with the same package, no hang. |
+| DebugMod (UGC 6607338) | **Pending regression test** on this package (passed at 1x on 2026-12-20 with the diagnostic build, R4). |
+| Der Riese (UGC 6055676) | **Pending regression test.** |
+| GunRange (base game) | **Pending regression test.** |
+
+The investigation is closed. No further rendering investigation or engine change unless the user asks for it.
+
+**Open items carried forward for engine or Quest driver upgrades.**
+
+1. The underlying defect (multisampled scene pass with both multisampled subpasses empty) is unresolved; follow the
+   upgrade checklist below before removing the workaround.
+2. DebugMod, Der Riese and GunRange are untested on the final package.
+3. Quest 3S, Quest Pro and Quest 2 keep 4x MSAA and are untested for this hang.
+4. E59-4 must be reviewed on every upgrade (`UnrealEngine_Customisations.md` §2a).
+5. The stencil-write synchronisation hazard and `VUID-vkCmdDraw-None-09600` (sections below) stay open.
+6. The untested E59-5 hypotheses are listed above in case the work is ever reopened.
+
+**Workaround (project configuration only, 2026-12-21).** `Config/DefaultDeviceProfiles.ini`:
+
+```
+[Meta_Quest_3 DeviceProfile]
++CVars=r.MSAACount=1
+```
+
+* The engine's Android device profile selector picks `Meta_Quest_3` when `DeviceMake == "Oculus"` and
+  `HMDSystemName == "Meta Quest 3"` (log: `Selected Device Profile: [Meta_Quest_3]`). Parents: `Android_OpenXR` →
+  `Android_Mid` → `Android`. `Meta_Quest_3S`, `Meta_Quest_Pro`, `Oculus_Quest2` and `Oculus_Quest` are sibling
+  profiles, so they keep 4x. **They have not been tested for this hang.**
+* `DefaultEngine.ini` still has `r.MSAACount=4` and `r.Mobile.AntiAliasing=3`. Windows and PCVR (including a Quest 3
+  used through Link, Air Link or Virtual Desktop) never select an Android profile and are unchanged.
+* The device profile is applied during engine start, before the RHI and any render target exist, with priority
+  `SetByDeviceProfile`. That is above project settings, scalability groups and `GameUserSettings`, so graphics-quality
+  changes cannot raise it. Only a console command, a command-line or `[ConsoleVariables]` override, or C++/Blueprint
+  code that sets the variable can. On 2026-12-21 no project C++, Blueprint, map, config file or packaging script set
+  `r.MSAACount` (source and asset search). **Never add one for Quest.**
+* Visual cost: no multisample edge smoothing on Quest 3. Accepted by the user on 2026-12-21.
+
+**Upgrade checklist (new Unreal Engine version or new Quest system software/driver). Do not restore MSAA
+automatically; this is a manual test the user decides to run.**
+
+1. Build and install a normal Development Quest package with the workaround still in place. Confirm
+   `r.MSAACount = "1"` (`LastSetBy: DeviceProfile`) and that the game plays.
+2. Start capturing the kernel log: `adb logcat -b kernel -b main` filtered for `GPU hang`, `kgsl` and `adreno`.
+3. Temporarily restore 4x for one launch only, without editing any file:
+   `adb shell setprop debug.ue.commandline "-ini:Engine:[ConsoleVariables]:r.MSAACount=4"`, then start the game.
+   Confirm with the console command `r.MSAACount` (expect 4) and the log line `Set CVar [[r.MSAACount:4]]`.
+4. Travel into each original failing map: TDM/FAKE (`LVL_FAKE_Persistent`, UGC 5199871), DebugMod (UGC 6607338),
+   GunRange, plus Der Riese as the control. Repeat each several times; the hang appeared within the first second
+   after the load.
+5. Any `GPU hang detected` line or freeze means the defect is still present: keep the workaround.
+6. Clear the override in every case: `adb shell setprop debug.ue.commandline ''`.
+7. Only if every map passes repeatedly, and the user approves, remove the `Meta_Quest_3` entry, repackage and repeat
+   the whole test on the packaged default before calling the workaround removed.
+8. Also check whether Epic changed the mobile custom resolve subpass (`FVulkanRenderPassBuilder::BuildCreateInfo`,
+   `MobileShadingRenderer.cpp`) and review E59-4 (`UnrealEngine_Customisations.md` §2a).
+
+**Engine state after the investigation.** E59-3 (diagnostic journal) removed, E59-5 cancelled, E59-4 kept as a
+correctness correction. The two validation findings below stay open as separate items.
+
+## Lobby-to-mod travel: connected Quest client does not mount the mod (recorded 2026-12-21, NOT investigated)
+
+Seen once during the final Quest verification (log `F1_final_verification_1x\ZeroPayVR_travelfail.log`); unrelated to
+rendering. Not investigated beyond the client log; no Blueprint or C++ was read.
+
+* The client joined while the dedicated server was in `LVL_Server_Lobby_Office`. The server entry advertised no mod ID
+  and the client mounted no mod pak. When the server travelled to `LVL_GM_TDM_TestHarness1`, the client reported
+  `TravelFailure: PackageMissing` and returned to the main menu. The mod was downloaded and valid at that time.
+* The immediate rejoin mounted the pak correctly but failed with `Session (ZeroPayVRSession) already exists, can't join
+  twice` (shown as "UnknownError"): the EOS session of the first join was not destroyed after the travel failure.
+* Works: restart the game and join when the server is already on the mod map.
+
+## Vulkan mobile scene pass: stencil-write synchronisation hazard (recorded 2026-12-21, NOT corrected)
+
+Outstanding, deliberately kept out of engine customisation E59-4 (user decision 2026-12-21) so the first E59-4 device
+test has one variable. The E59-4 result is now established (pass conformant, hang not cured) and the hang investigation
+is closed; this item stays open on its own. Any correction is a new engine modification and needs explicit approval.
+
+**Validation message (complete; revision 3 APK without E59-4, Quest 3, main menu, 4x MSAA, `-vulkanvalidation=2
+-vulkandebugsync`; evidence `I:\GameDev\E59-3_rev3_runs\V1_validation_layer\validation_messages.txt`, copy in
+`I:\GameDev\Backups\UE59_EngineCustomisations\E59-4_ConformantCustomResolvePass\evidence_original_build\`):**
+
+```
+[2026.12.21-09.14.20:409][  0]LogVulkanRHI: Warning: *** [Error:Validation(SYNC-HAZARD-WRITE-AFTER-WRITE)] vkCmdDrawIndexed(): WRITE_AFTER_WRITE hazard detected. vkCmdDrawIndexed writes to stencil aspect of depth-stencil attachment  in subpass 1 (VkImageView 0x12bb00000012bb, VkImage 0x111b000000111b[SceneDepthZ:(FVulkanTexture*)0x0x6f1f5c02a0]), which was previously written during an image layout transition initiated by vkCmdNextSubpass.
+The current synchronization allows VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT accesses at VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, but to prevent this hazard, it must allow VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT accesses at VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT.
+```
+
+* **Affected resource:** the multisampled scene depth/stencil image (`SceneDepthZ`), stencil aspect, in the mobile
+  scene render pass.
+* **Accesses:** earlier write = the automatic layout transition at the first `vkCmdNextSubpass` (subpass 0
+  depth/stencil layout → `DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL`); later write = a subpass 1 draw's stencil write
+  in the fragment-test stages.
+* **Dependency responsible:** subpass 0→1 in `FVulkanRenderPassBuilder::BuildCreateInfo`
+  (`Engine/Source/Runtime/VulkanRHI/Private/VulkanRenderpass.h`, "Color write and depth read sub-pass"). Its
+  destination scope is `FRAGMENT_SHADER` / `INPUT_ATTACHMENT_READ` only (with E59-4, in the mixed-sample custom
+  resolve pass, plus `COLOR_ATTACHMENT_OUTPUT` / `COLOR_ATTACHMENT_READ`), so subpass 1's depth/stencil attachment
+  accesses are not ordered after the transition.
+* **Scope:** pre-existing engine behaviour, identical in UE 5.5; it applies to the plain depth-read pass as well as the
+  custom resolve pass. E59-4 neither fixes nor worsens it. After E59-4 the message's "current synchronization allows"
+  clause is expected to also list `COLOR_ATTACHMENT_READ` at `COLOR_ATTACHMENT_OUTPUT`; that is not a new violation.
+* **Proposed correction (not applied):** widen the 0→1 dependency destination with
+  `VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT` and `VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT`, the two bits the
+  message names. Probably incomplete: the layer names only the first failing access, so stencil writes or depth tests
+  performed in early fragment tests would also need `VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT` and
+  `VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT`. Decide the scope (custom resolve pass only, or every depth-read pass)
+  and confirm with a validation run before and after.
+* **Related, also not addressed:** subpass 0 colour writes versus subpass 1 colour writes are not expressed by the 0→1
+  dependency either (not reported; the layer prints one message per identifier and may be hiding it);
+  `VUID-vkCmdDraw-None-09600` (scene colour input-attachment descriptor layout) and `VUID-vkCmdDrawIndexed-None-07839`
+  (dynamic stencil reference never set) from the same run.
+* **Observed effect:** none attributed. Whether it contributes to the Quest GPU hang is unknown.
+
+## Vulkan mobile scene pass: `VUID-vkCmdDraw-None-09600` input-attachment layout (recorded 2026-12-21, UNRESOLVED)
+
+Unresolved investigation item (user decision 2026-12-21), kept alongside the stencil-write hazard above. **Do not
+assume the `SceneDepthZ` instance is pre-existing or newly introduced by E59-4** until comparable unfiltered evidence
+exists from both builds. No correction proposed yet.
+
+The identifier is reported by both builds, but the first (and only printed) instance names a different image:
+
+Original build (revision 3 APK, `I:\GameDev\E59-3_rev3_runs\V1_validation_layer\`):
+
+```
+[2026.12.21-09.14.21:108][  0]LogVulkanRHI: Warning: *** [Error:Validation(VUID-vkCmdDraw-None-09600)] vkQueueSubmit(): pSubmits[0] command buffer VkCommandBuffer 0x69df0ff320[FVulkanCommandBuffer 19] expects VkImage 0x11180000001118[SceneColorMS:(FVulkanTexture*)0x0x6f1f5bfa80] (subresource: aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, mipLevel = 0, arrayLayer = 0) to be in layout VK_IMAGE_LAYOUT_GENERAL--instead, current layout is VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL.
+```
+
+E59-4 build (`I:\GameDev\E59-3_rev3_runs\V2_validation_layer_E59-4\`):
+
+```
+[2026.12.21-10.22.53:597][  0]LogVulkanRHI: Warning: *** [Error:Validation(VUID-vkCmdDraw-None-09600)] vkQueueSubmit(): pSubmits[0] command buffer VkCommandBuffer 0x69dbd0ded0[FVulkanCommandBuffer 19] expects VkImage 0x10c600000010c6[SceneDepthZ:(FVulkanTexture*)0x0x6f1c1b4d20] (subresource: aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, mipLevel = 0, arrayLayer = 0) to be in layout VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL--instead, current layout is VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL.
+```
+
+Both end with the same spec sentence: "…all image subresources identified by that descriptor must be in the image
+layout identified when the descriptor was written."
+
+* **What is known:** both are input-attachment descriptor layout checks reported at `vkQueueSubmit`; in both the
+  "current" layout equals the attachment's layout after the render pass. The engine writes input-attachment descriptors
+  with `GENERAL` unless `r.Vulkan.InputAttachmentShaderRead` is set, while the custom resolve subpass declares scene
+  colour as `SHADER_READ_ONLY_OPTIMAL` (`VulkanRenderpass.h`).
+* **What is not known:** whether both instances occur in both builds (the engine prints one message per identifier,
+  `r.Vulkan.UniqueValidationMessages=1`, and the layer stops after 10 repeats), whether the check is a true violation
+  or an artefact of when the layer evaluates the layout, and whether E59-4 changed anything here.
+* **Evidence needed:** one validation launch of EACH build with the one-per-identifier filter off from process start,
+  same scene, then compare the full set of 09600 instances. Not scheduled (no further validation launches for now).

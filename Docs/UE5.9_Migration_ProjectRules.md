@@ -100,6 +100,12 @@ cooking and from the packaged pak/container files. This applies to Windows, Linu
   `/Game/NEW/mod/snd/Game_SFX/BoardBreak/wall/stone_break_01`, which is therefore not present in packaged builds.
 * **Scope:** These exclusions apply to base game and server packaging. They do not apply to standalone UGC cook
   operations that the user explicitly requests.
+* **UGC mod cooks (2026-12-17):** UE 5.9's cooker drops never-cook packages even when they are requested with `-map=`.
+  The ZeroPay mod pipeline (`ZeroPayEditorButtonsPlugin_CookPak.cpp`, `ExecuteCookShellCmd`) therefore removes only
+  the `/Game/ZeroPayMods` entry **for the mod cook process** with
+  `-ini:Game:[/Script/UnrealEd.ProjectPackagingSettings]:-DirectoriesToNeverCook=(Path=\"/Game/ZeroPayMods\")`.
+  `DefaultGame.ini` keeps the entry. Never "fix" a mod cook by editing `DefaultGame.ini`. The pack functions refuse to
+  build a mod pak that contains no `ZeroPayMods/UGC<ID>/` files.
 
 * **Android/Quest cook root (recorded 2026-12-16):** every Android cook must pass
   `-AdditionalCookerOptions=-PACKAGE=/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1`
