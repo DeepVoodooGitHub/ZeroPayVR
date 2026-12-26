@@ -222,7 +222,8 @@ validation have not recurred since their repairs.
 
 ### Deferred issues (recorded, deliberately NOT repaired)
 
-1. **Dead TDM players occasionally do not respawn.**
+1. **Dead TDM players do not respawn.** Superseded by TDM-2 below (it happens every time; root cause found
+   2026-12-21). The notes below are the original record.
    * Reported intermittently during TDM PIE testing; no reliable reproduction yet.
    * Suspects:
      * the human player's death → respawn chain in `BP_TDM_GameMode` and `BP_ZP_VRCharacter_r1`;
@@ -231,7 +232,9 @@ validation have not recurred since their repairs.
    * The bot guard does **not** touch player respawning.
    * Next step: capture server and client logs around a failed respawn (controller, pawn, possession state,
      game-mode respawn calls) before changing anything.
-2. **Bullet spawn collision warnings.**
+2. **Bullet spawn collision warnings.** (2026-12-26: measured during TDM-3; **not** the cause of the missing bot
+   damage. In PIE only about 57 rejected spawns were logged against several thousand bot shots; the server's bot
+   bullets that do spawn fly and hit their targets. Still open as a minor shot-loss / log-noise issue.)
    * Both spawn sites in `BP_ZP_GunBase_r1` (`PerformHitLogic_SERVER`, `VisualiseFiredBullet`) use
      `AdjustIfPossibleButDontSpawnIfColliding`. Bullets spawned inside or against the muzzle, hand or pawn
      geometry are rejected, with a "SpawnActor failed because of collision at the spawn location" warning.
@@ -273,6 +276,273 @@ validation have not recurred since their repairs.
      * EOS/EIK session departure (unregister player, leave session) on the client and the server;
      * network timeout handling: the `ConnectionTimeout` / `InitialConnectTimeout` net driver settings, and whether the
        Quest client closes its connection cleanly when the app is suspended or quit.
+7. **Editor mod.io plugin: creating a mod with an invalid image gives no useful error (recorded 2026-12-21; not
+   investigated).**
+   * In the editor mod.io plugin, creating a mod with an invalid image (wrong height/width, etc.) fails, but the error
+     is either not reported to the user or is cryptic.
+   * Expected: a clear message saying the image was rejected and why (for example the required dimensions or size).
+8. **Character animation Blueprint reads its destroyed owner (recorded 2026-12-26; framework; not investigated).**
+   * `ABP_ZP_Character_UE5` logs "Attempted to access BP_TDM_PlayerCharacter_Desktop_C_n via property
+     CallFunc_TryGetPawnOwner_ReturnValue_1, but ... is not valid (pending kill or garbage)" (graph `IsValid`, Execute
+     Ubergraph) every time a character is replaced: the spawn swap at join, death, respawn. About 440 lines per
+     character in a 5-minute PIE match.
+   * Pre-existing: already in the first baseline PIE run of 2026-12-26 (18:39), before any TDM-2/3/4 edit.
+   * Seen with the TDM desktop characters in dedicated-server PIE; VR characters and CODz not checked. No functional
+     effect seen so far (log noise, some per-frame cost while it lasts).
+   * Next step when picked up: check whether the anim instance outlives its mesh/owner (e.g. a leader-pose or copied
+     mesh) and where `TryGetPawnOwner` is cached in the event graph.
+
+9. **Player hits: the client's visual bullet decides, not the server bullet (recorded 2026-12-26; framework; existing
+   design, not to be redesigned now).**
+   * A player's shot spawns a visual bullet on the shooter's client and a server bullet; only the owning client's
+     visual bullet claims a hit (`EscaluateClientHitToServer`), the server bullet never applies player damage. The two
+     can disagree: in a listen-server PIE test the host's visual bullet hit a wall while the server bullet of the same
+     shot hit an enemy bot, so no damage was applied (the reverse, damage the server bullet would not confirm, is
+     equally possible). Bot shots are not affected (server-authoritative since TDM-3).
+   * Related: the client's hit claim is trusted (TDM-3 security note); both belong with the lag-compensation/rewind
+     work. Not a double-damage path.
+
+### TDM gameplay issues (UGC 5199871) – priority list (recorded 2026-12-21; TDM-1/2/5 in progress 2026-12-26)
+
+All TDM issues are grouped here, in the proposed order of investigation.
+
+| Priority | ID | Issue | Status (2026-12-26) |
+|---|---|---|---|
+| 1 | TDM-1 | Late-joining players are not spawned | **Open.** Active-phase joins spawn in dedicated-server PIE; a join after the match ends gets a spectator forever (phase 3 never ends, needs the TDM-5 consumer). VR late join and the user's original failure still unconfirmed. |
+| 2 | TDM-2 | Dead players never respawn | **Fixed in the editor, PIE-verified (desktop, dedicated server) 2026-12-26.** Needs packaged Quest/PCVR/desktop test after rebuild, repackage and TDM recook. |
+| 3 | TDM-3 | Bots' bullets cause no damage | **Fixed in the editor, PIE-verified 2026-12-26** (dedicated and listen server, desktop): framework server-side damage for bot shots; TDM friendly-fire policy (default off, lobby option), enemy-only targeting, human-death scoring. Needs packaged VR test. |
+| 4 | TDM-4 | Check that bots simulate reloading | **Fixed in the editor, PIE-verified 2026-12-26**: bots reload and resume, repeated cycles, death mid-reload safe. Needs packaged server test. |
+| with 1–2 | TDM-5 | Framework "end level" API for mods | **Request side built and called by TDM (PIE-verified).** Consumer not built. Direction agreed with the user 2026-12-26 (see TDM-5); no automatic travel yet. |
+
+**Test method (2026-12-26).** Multiplayer PIE in the editor: Play As Client (dedicated server in-process), 2 clients,
+one process, `LVL_GM_TDM_TestHarness`, PIE config options from `BuildPIEConfigOptions` (bots on, 5 min match). PIE
+clients have no headset, so they exercise the **desktop** path only. Driven through Unreal MCP Python:
+* death: `GameplayStatics.ApplyPointDamage(pawn, 500)` on the server world;
+* late join / disconnect: `open 127.0.0.1:17777` on a client world (the client leaves and joins again as a new
+  player, which is exactly a late join);
+* state read from the server world: match phase and timers, each human `PlayerState` (`TeamIndex`, `Health`), pawn
+  class, nearest `BP_TDM_PlayerStart` and its team, `DisableMovement`, and a count of non-bot pawns (to catch
+  duplicates or leftovers).
+Scripts are not kept in the repository.
+
+Seen during these runs, not caused by these changes: the `ABP_ZP_Character_UE5` "TryGetPawnOwner ... not valid"
+errors, now recorded as its own issue (deferred item 8 above).
+
+* **TDM-1: late-joining players do not appear to be spawned.** (TDM)
+  * Phases (`ENUM_TDM_MatchPhase`): 0 server warm-up, 1 match warm-up, 2 match active, 3 match end.
+  * A join during phase 2 runs `BP_TDM_PlayerController` `BeginPlay` → `MatchWarmupPhaseEvent` (switch to the TDM
+    character classes, `DestroyAndRespawnPawns`) → `MatchMainPhaseEvent`. The 17:30 Quest join on 2026-12-21 (server
+    `GameDuration` 20 min) followed this path and spawned a `BP_TDM_PlayerCharacter_VR`.
+  * PIE 2026-12-26 (desktop, dedicated server): **initial spawn** correct for both players (teams 0 and 1, each 40 uu
+    from a spawn point of its own team, movement enabled). **Late join in phase 2: 5 of 5 joins spawned** a
+    `BP_TDM_PlayerCharacter_Desktop` at a spawn point of the assigned team, no leftover pawns.
+  * Desktop team assignment re-checked: the earlier suspicion (desktop characters get no team or team spawn point) is
+    **ruled out** by the PIE run above, not just by the class hierarchy.
+  * **Confirmed defect: phase 3 never ends.** `BP_TDM_GameMode.PerSecondTimerEvent` counts `EndTimeout` down and then
+    does nothing (PIE: `EndTimeout` reached −74 and kept falling). A player who joins then gets the spectator pawn and
+    no team (`BeginPlay` has no phase-3 branch). With a 20 min match every join from about 20 minutes after map load
+    hits this. Fixing it needs the TDM-5 consumer: TDM will call `RequestLevelEnd` when `EndTimeout` reaches 0.
+  * Not reproducible in PIE: the VR path (no headset). A VR client waits in `AttemptHMDTrackingEvent` until the headset
+    reports valid tracking before the server spawns anything, so a Quest that is not being worn (proximity sensor) or
+    is not tracking at join will not spawn until it is. This is a candidate for the user's original failure, not
+    confirmed.
+  * Reproducible packaged test (to run once the fixes are in): dedicated server on the TDM map; (a) join in phase 2
+    from Quest, PCVR and desktop, one at a time, at least 1 minute after map load; (b) join after the match has ended;
+    record time since map load, platform and whether a TDM character appears.
+* **TDM-2: dead players never respawn** (every time). Deferred item 1 above. (Framework hook + TDM logic)
+  * Root cause (graphs and PIE): `BP_ZP_VRCharacter_r1` "Damage EventGraph" → `ReceivePointDamage` →
+    `BP_ZP_PlayerState_r1.ReduceHealth`; on death the character calls the controller's `RespawnSpectator_SERVER`,
+    which destroys the character and possesses a spectator at the death location. Nothing tells the game mode. PIE
+    2026-12-26 reproduced it: after a death the player stayed a `BP_ZP_DesktopSpectator_r1` (team kept, health
+    regenerated) until the end of the match.
+  * Existing extension points checked, none is a death notification: dispatchers `BP_ZP_GameMode_r1.OnCharacterSpawned`
+    (fires on every possession, including the spectator at join, with a null character for spectators),
+    `BP_ZP_PlayerController_r1.OnPawnSpawned` (only from `SpawnPawn`, not from `RespawnSpectator_SERVER`),
+    `BP_ZP_VRCharacter_r1` climbing dispatchers, `BP_ZP_PlayerBot_AIController.OnBotDeath` (bots only); no C++ delegate
+    in the module. Inferring a death from "a spectator was possessed" would also fire at join and on phase changes.
+  * Fix, framework (C++, `AZeroPay_GameMode_r1`, additive): `NotifyPlayerDied(Player, DeadPawn, Killer, DamageCauser)`
+    (BlueprintAuthorityOnly) broadcasts `OnPlayerDied` once per dead pawn (repeat calls for the same pawn are
+    ignored). Called from the `BP_ZP_VRCharacter_r1` "Damage EventGraph" death branch **after**
+    `RespawnSpectator_SERVER` (Get Game Mode → Cast To ZeroPay_GameMode_r1 → NotifyPlayerDied(ZPPlayerController,
+    self, InstigatedBy, DamageCauser)), so a listener can never respawn before the spectator swap. Built and wired
+    2026-12-26; backup of the character in the same backup folder.
+  * Fix, TDM (done 2026-12-26, saved, backups in `I:\GameDev\Backups\ZeroPayVR_TDMRespawn_2026-12-26`):
+    * `BP_TDM_PlayerController`, new graph page "Respawn": `RequestRespawn(Delay)` (one pending respawn at a time,
+      only in phases 1–2), `RespawnTimerEvent` (re-checks the phase and that the pawn is still not a TDM character,
+      restores `Health` to `MaxHealth`, then the join path `MatchWarmupPhaseEvent` (+ `MatchMainPhaseEvent` in phase 2)),
+      `CancelPendingRespawn`; `MatchEndPhaseEvent` now calls `CancelPendingRespawn`; variable `RespawnTimerHandle`.
+      Disconnect and level travel need nothing extra: the timer belongs to the controller, which is destroyed.
+    * `BP_TDM_GameMode`: variable `RespawnDelay` (Integer, default 5; integer so it can later become a lobby option);
+      new function `ObtainTDMSpawnInformationForPlayer(PlayerState)` used by `PlayerHasSpawnedEvent`: a player that
+      already has a team keeps it and gets a spawn point of that team; new players are balanced as before. Before
+      this, every spawn re-balanced the team, so a respawn could change team.
+    * `BP_TDM_GameMode`, new graph page "Respawn": `ZeroPayStartPlay` binds `OnPlayerDied` → `PlayerDiedEvent` →
+      the player's `BP_TDM_PlayerController.RequestRespawn(RespawnDelay)`.
+  * PIE results 2026-12-26 with the full chain (real damage → `NotifyPlayerDied` → `OnPlayerDied` → respawn):
+    * 5 death/respawn cycles on both players: one `[PlayerDied]` log line, one "Respawn scheduled" and one respawn
+      5 s later each time; same team, team spawn point, health 100, movement enabled, one TDM character per player.
+    * Three hits on the same character in one frame: one notification, one respawn, no extra pawn.
+    * Late join in phase 2 after the change: spawned normally.
+    * Disconnect while a respawn was pending: no respawn for the old controller, the player rejoined once, no leftovers.
+    * Death in the match-end phase: "Match not running, no respawn"; the player stays a spectator for the scoreboard.
+    * Death just before the match end (full chain, real damage, 2026-12-26 19:23): killed with 3 s of the match left.
+      One `[PlayerDied]`, "Respawn scheduled" in phase 2; phase 3 started before the 5 s were up; **no respawn**
+      ("Respawning player" never logged). 12 s and 37 s later the player was still a spectator (team kept, one TDM
+      character in the world, the other player's); exactly one `[LevelEnd]` request.
+  * Earlier PIE results 2026-12-26 (respawn requested by script before the C++ was built): 4 death/respawn
+    cycles: each respawned after the 5 s delay as `BP_TDM_PlayerCharacter_Desktop`, same team, team spawn point,
+    health 100, movement enabled, exactly one TDM character per player, spectator destroyed. A duplicate request was
+    refused ("Respawn already pending"). Disconnect while a respawn was pending: no respawn fired for the old
+    controller, the rejoining player spawned once, no leftover pawns. `MatchEndPhaseEvent` with a respawn pending: no
+    respawn.
+  * Not changed (user instruction): `ReduceHealth` sets `IsDead` to **false** on death and health regenerates
+    (+5 every 0.25 s). CODz (UGC6005574) also uses these members. CODz never binds `OnPlayerDied`, so it is unaffected.
+* **TDM-5: end-level API.** (Framework)
+  * Built (C++, `AZeroPay_GameMode_r1`, 2026-12-26): `RequestLevelEnd(Reason)` (BlueprintAuthorityOnly; reasons
+    Completed, TimeLimit, ScoreLimit, Aborted; repeat calls ignored), `BeginLevelEndTransition()` for the consumer,
+    `IsLevelEndRequested`, `GetLevelEndState` (Running → EndRequested → Completing), `GetLevelEndReason`, and the
+    `OnLevelEndRequested` dispatcher. With nothing bound it logs a warning that the server stays on the level.
+  * **Requesting is not completing.** Until a framework consumer binds `OnLevelEndRequested` and moves the server on,
+    the match-end hang (TDM-1) remains. No travel or restart has been added; the consumer's design is pending a
+    decision with the user. Candidates seen: `BP_ZP_ServerLogic` (`AttemptServerTravelEvent`, `ExecuteLobbyMigration`,
+    `OnServerTravel`) and the empty `BP_ZP_GameMode_r1.ResetToLobby` function.
+  * TDM calls `RequestLevelEnd(TimeLimit)` when `EndTimeout` reaches 0 (`PerSecondTimerEvent`, phase-3 branch; it
+    keeps calling every second and the repeats are ignored). PIE 2026-12-26: exactly one "[LevelEnd] Level end
+    requested (TimeLimit)" line and the "no framework consumer" warning; the server stayed on the level as expected.
+  * **Agreed direction (user, 2026-12-26), not built:** the mod only announces that its match has ended (the
+    existing `RequestLevelEnd`); the framework or the server configuration decides what happens next: return to the
+    lobby, restart the level, or rotate to the next map. No automatic travel or restart until that consumer is designed.
+* **TDM-3: bots' bullets cause no damage.** (Framework: `BP_ZP_GunBase_r1` + `BP_ZP_Bullet_Base_r1`; TDM policy)
+  * Chain traced in dedicated-server PIE 2026-12-26 (graphs read per graph; live bullets traced from Python on the
+    server and client worlds):
+    1. Firing decision: `BP_ZP_PlayerBot_Character.AttackEnemy` → `Bot_ManualFireWeapon_SERVER(Target)` →
+       `Bot_OnManualFire` → `Fire_SERVER` (server only). Worked: every bot had a target and emptied its magazine.
+    2. Targets (TDM): the old `BP_TDM_Bot_AIController.IsTargetValid` accepted enemy TDM bots and enemy
+       `BP_TDM_PlayerCharacter_VR` (the desktop character is a subclass of it, so desktop players were handled), and
+       returned **true for every other actor**, e.g. a dead player's spectator pawn (`BP_ZP_VRSpectator_r1` is a
+       `ZeroPay_VRCharacterBase_r1`, not a TDM character) of either team. (Corrects the earlier note that desktop
+       players fell through.)
+    3. Server bullet: `PerformHitLogic_SERVER` spawns `BulletActorClass` at `BulletFireLocation`, Owner = gun, no
+       explicit instigator (the engine then copies the gun's instigator, the bot), `AdjustIfPossibleButDontSpawnIfColliding`.
+       Traced bullets spawned, flew at the target and stopped on enemy bot capsules. Only ~57 spawns were rejected for
+       collision in thousands of shots, so deferred item 2 is not the cause.
+    4. **Failure point:** `BP_ZP_Bullet_Base_r1` `OnProjectileStop` → `ServerLogic` only waits a tick and destroys
+       the bullet ("we have removed server-side collision now because we do not have rewind support yet"). Damage
+       exists only on the client path: the **locally controlled** instigator calls
+       `BP_ZP_VRCharacter_r1.EscaluateClientHitToServer` → `ApplyPointDamage` on the server. Bots have no client, and
+       the visual bullets spawned for a bot (`VisualiseFiredBullet`) are not locally controlled, so they only play the
+       impact. **No code path applied damage for a bot's shot.**
+    5. Damage application (`ApplyPointDamage` → bot `ReceiveAnyDamage` / VR character `ReceivePointDamage`) works.
+       There is no rewind anywhere; bot hits are server-side, so none is needed for them.
+  * Fix, framework (backups: originals in `I:\GameDev\Backups\ZeroPayVR_TDMBotDamage_2026-12-26`, the intermediate
+    state in `I:\GameDev\Backups\ZeroPayVR_TDMFriendlyFire_2026-12-26`):
+    * `BP_ZP_GunBase_r1`: variable `SpawningServerAuthoritativeBullet` (bool), set true just before and false just
+      after the `SpawnActor` in `PerformHitLogic_SERVER`.
+    * `BP_ZP_Bullet_Base_r1`: variable `ServerDamageInstigator` (Controller); function
+      `InitialiseServerAuthoritativeDamage`, called **first in BeginPlay** (BeginPlay runs inside the gun's `SpawnActor`,
+      before the bullet can move or hit anything): on the server, if the owner gun has the flag set and the gun is
+      held by a `BP_ZP_PlayerBot_Character`, it stores the bot's controller. Function
+      `ApplyServerAuthoritativeDamage(HitInfo)`, called first in `OnProjectileStop` → `ServerLogic`:
+      `ApplyPointDamage(HitActor, Damage, -FwdVector, HitInfo, ServerDamageInstigator, gun)` only for a marked bullet
+      and never on the shooter's own pawn.
+    * Why a flag and not the instigator: the engine gives the server bullet the gun's instigator, and on a listen
+      server the visual bullet of the same shot is spawned in the same world, so neither "no instigator" nor "has
+      authority" tells them apart. The first version (gun marks the bullet after `SpawnActor` returns) had a timing gap
+      and once hit a bullet destroyed while spawning; it has been removed (`ConfigureServerBullet` deleted).
+    * Framework, found once bots could kill humans: `BP_ZP_VRCharacter_r1.GetPlayerName` (death-shot display, called
+      with the killer) cast the killer to `BP_ZP_PlayerController_r1` and logged "Accessed None" for every death by a
+      bot. It now accepts any controller and returns an empty name when there is no ZeroPay player state.
+  * Fix, TDM (friendly fire, team identification, scoring):
+    * `BP_TDM_GameMode`: `GetTDMTeamIndex(Actor)` (Pawn or Controller → PlayerState → `BP_TDM_PlayerState.TeamIndex`,
+      −1 without a team) and `GetTDMTeamIndexOfPlayerState`: the single team lookup for VR, desktop and bot
+      characters and controllers. `CanApplyTDMDamage(DamagedActor, InstigatedBy)`: the TDM team-damage policy
+      (allowed when friendly fire is on, when there is no instigator, for self damage, or when either side has no
+      team; refused between team-mates when friendly fire is off).
+    * Policy applied server-side in every TDM character's damage event: `BP_TDM_Bot_Character.ReceiveAnyDamage` and a
+      new `ReceivePointDamage` override in `BP_TDM_PlayerCharacter_VR` (graph page "Damage"; the desktop character
+      inherits it). Both use a small pure `PassesTDMDamagePolicy(InstigatedBy)`; refused damage never reaches the
+      framework's health handling. The policy lives only in TDM, so other mods keep their own rules.
+    * Default consistent: `EnableFriendlyFire` is false in the game mode, false in the lobby settings struct
+      `STRUCT_TDM_GameModeSettings` (checked, unchanged) and now false in `BuildPIEConfigOptions` (was "true"). It stays
+      a lobby option (applied by name through `ZeroPay_GameMode_UserConfigLibrary`).
+    * `BP_TDM_Bot_AIController.IsTargetValid`: only combat characters (`BP_ZP_PlayerBot_Character` or
+      `BP_ZP_VRCharacter_r1`) whose TDM team (same lookup) is known and differs from the bot's are targets, whatever
+      the friendly-fire setting. Spectators, unpossessed (dead) bots and other actors are ignored.
+    * Scoring: human deaths were never scored (no Deaths for the victim, no Kill for the killer). New
+      `BP_TDM_GameMode.RecordTDMPlayerDeath(Player, Killer)`, called from `PlayerDiedEvent` before the respawn request,
+      scores them like bot deaths. Team kills: `TeamKillPointsPenalty` (−100) was added to **Kills** in
+      `BP_TDM_Bot_Character.GiveControllerKillPoint`; it is now taken from **Points** (no kill counted), in both places.
+  * PIE results 2026-12-26 (Python monitor bound to every character's `OnTakeAnyDamage` on the server; "applied" =
+    the victim's health fell; friendly fire toggled at runtime through the config-option library):
+    * **Friendly fire off** (dedicated, 100 s, default settings): bot → enemy bot 248 hits applied; bot → friendly
+      bot 349 hits, **all refused**; every remaining "refused" enemy hit was on an already-dead bot. Human → friendly
+      bot refused, human → enemy bot applied (client hit RPC). Friendly bot → human refused (75 → 75), enemy bot →
+      human applied.
+    * **Friendly fire on** (dedicated): bot → friendly bot 123 applied, bot → friendly human 6 applied, human →
+      friendly bot applied, friendly bot → human applied (100 → 80).
+    * **Bot kills human, human respawns:** e.g. 19:58 and 20:16 "[PlayerDied] ... killer BP_TDM_Bot_AIController_C_n",
+      "Respawn scheduled", "Respawning player" 5 s later; the human's Deaths +1; no GetPlayerName errors after the fix.
+    * **Kill and score attribution**, checked per kill (counter deltas at the moment of the killing hit): 31 enemy
+      bot kills, 18 bot team kills, 1 bot → human kill, 1 human → friendly-bot team kill, all correct: victim
+      Deaths +1; enemy kill: killer Kills +1, Points +100 (`AdditionalScorePerKill`); team kill: Kills unchanged,
+      Points −100. Assists +25 each. The 51 checked deaths are from the friendly-fire-on run: 31 enemy kills by
+      bots, 18 bot team kills, 1 bot → human kill, 1 human → friendly-bot team kill.
+    * **Scoreboard identities:** every death adds one Death, only an enemy kill adds a Kill, so
+      Σ Deaths = Σ Kills + team kills (+ deaths with no killer). Kills = Deaths over a whole match therefore holds only
+      without team kills: the friendly-fire-**off** runs (dedicated 96/96, listen server 84/84, Points = 100 × Kills +
+      25 × Assists). In the friendly-fire-on runs Kills < Deaths is expected; those runs were checked per kill (above),
+      not by totals, because the monitor started after the first kills. Not exercised in PIE: a human killing a
+      human team-mate (`RecordTDMPlayerDeath` team-kill branch; the two PIE humans were on opposite teams).
+    * **Targeting** (target sampled every frame): enemy bots and enemy desktop players only; no friendly target in
+      any run, with friendly fire off or on. "No team" samples are targets that died while still being the bot's
+      current target (dead bots are unpossessed; dead humans become spectators).
+    * **Listen server, player damage applied once:** host shot with a held gun (Python-driven) at an enemy bot: two
+      bullets per shot (visual, server), neither marked; exactly one damage event per shot (70 → 40 → 10 → −20 with
+      30 damage), killer credited (host 2 kills, 225 points). Bot damage on the listen server also worked
+      (80 enemy hits applied, 52 friendly refused). One shot showed the existing client-authoritative behaviour (deferred item 9): the
+      visual bullet hit a wall while the server bullet hit the bot, so no damage; not a double-damage case.
+    * Dependent Blueprints compile: `BP_ZP_Gun_KA47_r1`, the UGC6106253 (WaW) bullet subclasses, `BP_TDM_Bot_Character`.
+  * Security note (not new, not changed): the player path trusts the client's hit claim (hit actor and damage come from
+    the client RPC). Release-relevant; belongs with the rewind work.
+* **TDM-4: check that bots simulate reloading correctly.** (Framework: `BP_ZP_GunBase_r1`, `BP_ZP_PlayerBot_Character`)
+  * Defect confirmed in PIE: within about 70 s every bot had 0/30 ammo, kept its target and never fired again.
+  * Root cause: the reload is driven by `OnEmpty_SERVER` (bound by `BP_ZP_PlayerBot_Character` →
+    `HandleGunEmptyEvent_SERVER`: stop firing, delay 0.5 s to 1.2/0.9/0.6 s by difficulty, `FillMagazine_SERVER`,
+    fire again). `OnEmpty_SERVER` is raised only when `UseBullet_SERVER` fails, i.e. on a shot attempted with an empty
+    magazine (for players: the chambered round). For bots `CanOwnerFireGun` refuses to fire at 0 bullets, so that shot
+    never happens and the reload never starts. The repeating server fire timer kept running.
+  * Fix: `BP_ZP_GunBase_r1` pure function `HasChargeForNextShot(ChargedAfterShot)` replaces the condition of the
+    "charged after the shot?" branch in `PerformHitLogic_SERVER`: for a bot owner it returns false when the magazine
+    is now empty, so the shot that empties the magazine raises `OnEmpty_SERVER`. Players: unchanged.
+    `BP_ZP_PlayerBot_Character`: pure function `CanResumeFiringAfterReload` (alive, gun and magazine valid) checked
+    after the reload delay, so a bot that died during the delay neither refills nor restarts its dropped gun.
+  * PIE results: reload delays 0.46–1.39 s after the magazine emptied (frame sampling included), refilled to 30
+    (`MaxBullets`), firing resumed; up to 9 complete cycles per bot in one run (92 reloads in 75 s), 38 in the final
+    100 s run; magazines never went below 0. **Death mid-reload** (a bot killed by script the frame its magazine hit 0,
+    in four runs): its dropped gun stayed at 0 ammo with no target and no owner, never refilled or fired again, no
+    errors. Respawned bots get a new pawn and a new, full gun.
+
+**Remaining packaged-test requirements (TDM-1 to TDM-4, after rebuild/repackage of the framework and TDM recook):**
+* VR (Quest 3 and PCVR): late join in phase 2 and after match end (TDM-1); death and respawn, including a death by a
+  bot (TDM-2); being hit by bots, friendly and enemy, with friendly fire off and on (lobby option) (TDM-3).
+* Real held-gun firing by VR players on a dedicated Linux server: enemy hits damage, team-mate hits refused with
+  friendly fire off, one damage per hit; the same once on a listen-server host if listen servers are used.
+* Bots on the packaged Linux server: damage, reload cycles and death mid-reload (as in PIE), and the scoreboard
+  (Kills, Deaths, Points) after a full match.
+* Two humans on the same team with friendly fire on: a team kill gives the killer −100 Points and no Kill, the victim
+  +1 Death (not exercised in PIE).
+* Desktop clients on the packaged build: the same as the PIE desktop runs, as a regression check.
+* Rebuild order: the framework changes (C++ `ZeroPay_GameMode_r1`; Blueprints `BP_ZP_GunBase_r1`,
+  `BP_ZP_Bullet_Base_r1`, `BP_ZP_PlayerBot_Character`, `BP_ZP_VRCharacter_r1`) need new Win64, Linux server and Quest
+  packages; the TDM assets (`BP_TDM_GameMode`, `BP_TDM_Bot_Character`, `BP_TDM_Bot_AIController`,
+  `BP_TDM_PlayerCharacter_VR`, `BP_TDM_PlayerController`) need a UE 5.9 mod recook and upload of UGC5199871 after the
+  new base game is deployed (the mod calls the new framework functions). Other mods: no recook needed for these
+  changes (the framework additions are additive), but run the pending DebugMod / Der Riese / GunRange regression tests
+  on the new packages. TDM-5 (end-level transition) remains deferred.
+
+Related framework issues that also show up in TDM, kept under their own entries and not ranked here: a departed
+player's pawn stays in the world (deferred item 6 above), and a connected Quest client does not mount the mod when the
+server travels from the lobby ("Lobby-to-mod travel" section below).
 
 ---
 
