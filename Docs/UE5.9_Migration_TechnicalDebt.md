@@ -309,9 +309,9 @@ All TDM issues are grouped here, in the proposed order of investigation.
 | Priority | ID | Issue | Status (2026-12-26) |
 |---|---|---|---|
 | 1 | TDM-1 | Late-joining players are not spawned | **Open.** Active-phase joins spawn in dedicated-server PIE; a join after the match ends gets a spectator forever (phase 3 never ends, needs the TDM-5 consumer). VR late join and the user's original failure still unconfirmed. |
-| 2 | TDM-2 | Dead players never respawn | **Fixed in the editor, PIE-verified (desktop, dedicated server) 2026-12-26.** Needs packaged Quest/PCVR/desktop test after rebuild, repackage and TDM recook. |
-| 3 | TDM-3 | Bots' bullets cause no damage | **Fixed in the editor, PIE-verified 2026-12-26** (dedicated and listen server, desktop): framework server-side damage for bot shots; TDM friendly-fire policy (default off, lobby option), enemy-only targeting, human-death scoring. Needs packaged VR test. |
-| 4 | TDM-4 | Check that bots simulate reloading | **Fixed in the editor, PIE-verified 2026-12-26**: bots reload and resume, repeated cycles, death mid-reload safe. Needs packaged server test. |
+| 2 | TDM-2 | Dead players never respawn | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server).** Quest 3 verification outstanding. |
+| 3 | TDM-3 | Bots' bullets cause no damage | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server)**: bot damage, friendly-fire policy, enemy-only targeting, scoring. Quest 3 verification outstanding. |
+| 4 | TDM-4 | Check that bots simulate reloading | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server).** Quest 3 verification outstanding. |
 | with 1–2 | TDM-5 | Framework "end level" API for mods | **Request side built and called by TDM (PIE-verified).** Consumer not built. Direction agreed with the user 2026-12-26 (see TDM-5); no automatic travel yet. |
 
 **Test method (2026-12-26).** Multiplayer PIE in the editor: Play As Client (dedicated server in-process), 2 clients,
@@ -522,7 +522,13 @@ errors, now recorded as its own issue (deferred item 8 above).
     in four runs): its dropped gun stayed at 0 ammo with no target and no owner, never refilled or fired again, no
     errors. Respawned bots get a new pawn and a new, full gun.
 
-**Remaining packaged-test requirements (TDM-1 to TDM-4, after rebuild/repackage of the framework and TDM recook):**
+**Packaged validation (user, 2026-12-27):** the TDM-2/3/4 changes (commits `7505dd2`, `2366447`, `ed3dba0`) were
+validated on the Windows client against the Linux dedicated server. The first attempt failed only because the live
+server was still the 17 Dec build (the staged build had not been deployed; the old server also crashed on the new mod's
+unresolved `OnPlayerDied` reference). Since then `LinuxServerCookInConsole.bat` deploys automatically after a
+successful build. **Quest 3 verification remains outstanding** (the Quest items below).
+
+**Remaining packaged-test requirements (TDM-1 to TDM-4):**
 * VR (Quest 3 and PCVR): late join in phase 2 and after match end (TDM-1); death and respawn, including a death by a
   bot (TDM-2); being hit by bots, friendly and enemy, with friendly fire off and on (lobby option) (TDM-3).
 * Real held-gun firing by VR players on a dedicated Linux server: enemy hits damage, team-mate hits refused with
