@@ -108,11 +108,12 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintAuthorityOnly, Category = "ZeroPay|GameMode|LevelEnd")
 	void HandleLevelEndRequested(EZeroPayLevelEndReason Reason);
 
-	// The server lobby map's short name (Project Settings > Maps & Modes > Server Default Map)
+	// The standard server lobby map's short name (Project Settings > Maps & Modes > Server Default Map). Matches return
+	// to the selected lobby: ZeroPay_ModLifecycleLibrary::GetLobbyDestinationMap.
 	UFUNCTION(BlueprintPure, Category = "ZeroPay|GameMode|LevelEnd")
 	static FString GetServerLobbyMapName();
 
-	// True if this game mode's world is the server lobby map
+	// True if this game mode's world is this session's lobby (the active custom lobby, or the standard lobby)
 	UFUNCTION(BlueprintPure, Category = "ZeroPay|GameMode|LevelEnd")
 	bool IsServerLobbyLevel() const;
 

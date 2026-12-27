@@ -1,0 +1,924 @@
+// (c) Ginger Ninja Games Ltd
+
+#include "ModSupport/ZeroPay_ModLifecycle.h"
+#include "ZeroPayMod.h"
+#include "ModSupport/ZeroPay_ModEngine.h"
+#include "Support/ZeroPay_UGCSupportUtils.h"
+#include "VR/ZeroPay_GameInstance_r1.h"
+#include "VR/ZeroPay_GameState_r1.h"
+#include "VR/GameMode/ZeroPay_GameMode_r1.h"
+#include "Debug/ZeroPay_InternalDebug.h"
+#include "ZeroPayMod_DefinitionDataAsset.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "TimerManager.h"
+#include "HAL/FileManager.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "UObject/UnrealType.h"
+#include "Blueprint/UserWidget.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
+#include "Components/PanelWidget.h"
+
+TArray<FString> UZeroPay_ModLifecycleLibrary::PendingRefusals;
+
+namespace ZeroPayLifecycle
+{
+	static const TCHAR* ReleaseVersionPrefix = TEXT("zp-r1:");
+	static const FName GameInstanceModIDsProperty(TEXT("ModIDs"));
+
+	static bool FindModInfoFields(const UScriptStruct* Struct, const FInt64Property*& OutId, const FStrProperty*& OutName)
+	{
+		OutId = nullptr;
+		OutName = nullptr;
+		if (!Struct)
+		{
+			return false;
+		}
+		// Blueprint struct members are named "<Name>_<n>_<GUID>"
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
+		{
+			const FString PropName = It->GetName();
+			if (!OutId && PropName.StartsWith(TEXT("ModID")))
+			{
+				OutId = CastField<FInt64Property>(*It);
+			}
+			else if (!OutName && PropName.StartsWith(TEXT("Name")))
+			{
+				OutName = CastField<FStrProperty>(*It);
+			}
+		}
+		return OutId != nullptr;
+	}
+
+	static void ReadEntries(const FArrayProperty* ArrayProp, const void* ArrayAddr, TArray<TPair<int64, FString>>& Out)
+	{
+		const FStructProperty* Inner = ArrayProp ? CastField<FStructProperty>(ArrayProp->Inner) : nullptr;
+		const FInt64Property* IdProp = nullptr;
+		const FStrProperty* NameProp = nullptr;
+		if (!Inner || !ArrayAddr || !FindModInfoFields(Inner->Struct, IdProp, NameProp))
+		{
+			return;
+		}
+		FScriptArrayHelper Helper(ArrayProp, ArrayAddr);
+		for (int32 i = 0; i < Helper.Num(); ++i)
+		{
+			const uint8* Elem = Helper.GetRawPtr(i);
+			Out.Emplace(IdProp->GetPropertyValue_InContainer(Elem), NameProp ? NameProp->GetPropertyValue_InContainer(Elem) : FString());
+		}
+	}
+
+	static bool AppendEntries(const FArrayProperty* ArrayProp, void* ArrayAddr, const TArray<TPair<int64, FString>>& Entries)
+	{
+		const FStructProperty* Inner = ArrayProp ? CastField<FStructProperty>(ArrayProp->Inner) : nullptr;
+		const FInt64Property* IdProp = nullptr;
+		const FStrProperty* NameProp = nullptr;
+		if (!Inner || !ArrayAddr || !FindModInfoFields(Inner->Struct, IdProp, NameProp))
+		{
+			return false;
+		}
+		TArray<TPair<int64, FString>> Existing;
+		ReadEntries(ArrayProp, ArrayAddr, Existing);
+		FScriptArrayHelper Helper(ArrayProp, ArrayAddr);
+		for (const TPair<int64, FString>& Entry : Entries)
+		{
+			if (Existing.ContainsByPredicate([&Entry](const TPair<int64, FString>& E) { return E.Key == Entry.Key; }))
+			{
+				continue;
+			}
+			const int32 Index = Helper.AddValue();
+			uint8* Elem = Helper.GetRawPtr(Index);
+			IdProp->SetPropertyValue_InContainer(Elem, Entry.Key);
+			if (NameProp)
+			{
+				NameProp->SetPropertyValue_InContainer(Elem, Entry.Value);
+			}
+			Existing.Add(Entry);
+		}
+		return true;
+	}
+
+	static int64 ModIDFromPackage(const FString& PackageName)
+	{
+		// /Game/ZeroPayMods/UGC<ID>/...
+		static const FString Prefix(TEXT("/Game/ZeroPayMods/UGC"));
+		if (!PackageName.StartsWith(Prefix))
+		{
+			return 0;
+		}
+		const FString Rest = PackageName.Mid(Prefix.Len());
+		int32 Slash = INDEX_NONE;
+		const FString Digits = Rest.FindChar(TEXT('/'), Slash) ? Rest.Left(Slash) : Rest;
+		return Digits.IsNumeric() ? FCString::Strtoi64(*Digits, nullptr, 10) : 0;
+	}
+
+	static FString WorldPackage(const UWorld* World)
+	{
+		return World ? UWorld::RemovePIEPrefix(World->GetOutermost()->GetName()) : FString();
+	}
+
+	static bool IsStandardLobbyWorld(const UWorld* World)
+	{
+		return World && FPackageName::GetShortName(WorldPackage(World)) == AZeroPay_GameMode_r1::GetServerLobbyMapName();
+	}
+
+	static FString OwnerKey(const UZeroPay_GameInstance_r1* GI, EZeroPayModContentRole Role)
+	{
+		return UZeroPay_PakEngine::MakeOwnerKey(GI->GetContentOwnerId(), Role);
+	}
+
+	static void Report(const FString& Message, bool bError)
+	{
+		UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, Message, bError ? FDebugConsoleLevel::Error : FDebugConsoleLevel::Log);
+		if (bError)
+		{
+			UE_LOG(LogZeroPay, Error, TEXT("%s"), *Message);
+		}
+		else
+		{
+			UE_LOG(LogZeroPay, Log, TEXT("%s"), *Message);
+		}
+	}
+
+	static void MarkLobbyFailed(UZeroPay_GameInstance_r1* GI, const FString& Reason)
+	{
+		if (!GI || GI->LobbyState != EZeroPayLobbyState::Activating)
+		{
+			return;
+		}
+		GI->LobbyState = EZeroPayLobbyState::Failed;
+		GI->LastLobbyError = Reason;
+		GI->SessionLobbyModID = 0;
+		GI->ActiveLobbyModIDs.Reset();
+		GI->ActiveLobbyMap.Reset();
+		UZeroPay_PakEngine::Get()->ReleaseOwner(OwnerKey(GI, EZeroPayModContentRole::SelectedLobby));
+		Report(FString::Printf(TEXT("[Lobby] The selected lobby mod UGC%lld could not be used: %s The standard ZeroPay lobby is used instead. The selection is not retried until the server restarts (or a new hosted session starts)."),
+			GI->SelectedLobbyModID, *Reason), true);
+	}
+
+	static bool CallExecuteLobbyMigration(AActor* ServerLogic, int64 LobbyModID, const FString& Name)
+	{
+		UFunction* Fn = ServerLogic ? ServerLogic->FindFunction(TEXT("ExecuteLobbyMigration")) : nullptr;
+		if (!Fn)
+		{
+			return false;
+		}
+
+		uint8* Params = static_cast<uint8*>(FMemory::Malloc(FMath::Max<int32>(Fn->ParmsSize, 1), Fn->GetMinAlignment()));
+		FMemory::Memzero(Params, Fn->ParmsSize);
+		for (TFieldIterator<FProperty> It(Fn); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			It->InitializeValue_InContainer(Params);
+		}
+
+		// A lobby is a full mod: it is the "game-mode" entry of the settings, so BuildAssetListArray verifies and
+		// mounts it like a match's main mod and AttemptServerTravelEvent travels to its persistent level
+		bool bSet = false;
+		if (const FStructProperty* SettingsProp = FindFProperty<FStructProperty>(Fn, TEXT("LobbySettings")))
+		{
+			void* Settings = SettingsProp->ContainerPtrToValuePtr<void>(Params);
+			for (TFieldIterator<FProperty> It(SettingsProp->Struct); It; ++It)
+			{
+				const FString PropName = It->GetName();
+				if (PropName.StartsWith(TEXT("GameModeModioID")))
+				{
+					if (const FInt64Property* P = CastField<FInt64Property>(*It))
+					{
+						P->SetPropertyValue_InContainer(Settings, LobbyModID);
+						bSet = true;
+					}
+				}
+				else if (PropName.StartsWith(TEXT("GameModeName")))
+				{
+					if (const FStrProperty* P = CastField<FStrProperty>(*It))
+					{
+						P->SetPropertyValue_InContainer(Settings, Name);
+					}
+				}
+			}
+		}
+
+		if (bSet)
+		{
+			ServerLogic->ProcessEvent(Fn, Params);
+		}
+
+		for (TFieldIterator<FProperty> It(Fn); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			It->DestroyValue_InContainer(Params);
+		}
+		FMemory::Free(Params);
+		return bSet;
+	}
+}
+
+/* >>> Mod info arrays <<< */
+
+DEFINE_FUNCTION(UZeroPay_ModLifecycleLibrary::execModIDsFromModInfoArray)
+{
+	Stack.MostRecentProperty = nullptr;
+	Stack.StepCompiledIn<FArrayProperty>(nullptr);
+	void* ArrayAddr = Stack.MostRecentPropertyAddress;
+	FArrayProperty* ArrayProp = CastField<FArrayProperty>(Stack.MostRecentProperty);
+	P_FINISH;
+
+	P_NATIVE_BEGIN;
+	TArray<TPair<int64, FString>> Entries;
+	ZeroPayLifecycle::ReadEntries(ArrayProp, ArrayAddr, Entries);
+	TArray<int64> IDs;
+	for (const TPair<int64, FString>& Entry : Entries)
+	{
+		IDs.Add(Entry.Key);
+	}
+	*(TArray<int64>*)RESULT_PARAM = MoveTemp(IDs);
+	P_NATIVE_END;
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::ModIDsFromModInfoArray(const TArray<int32>& ModInfos)
+{
+	check(0); // CustomThunk
+	return TArray<int64>();
+}
+
+DEFINE_FUNCTION(UZeroPay_ModLifecycleLibrary::execAppendModIDsToModInfoArray)
+{
+	Stack.MostRecentProperty = nullptr;
+	Stack.StepCompiledIn<FArrayProperty>(nullptr);
+	void* ArrayAddr = Stack.MostRecentPropertyAddress;
+	FArrayProperty* ArrayProp = CastField<FArrayProperty>(Stack.MostRecentProperty);
+	P_GET_TARRAY(int64, ModIDs);
+	P_GET_PROPERTY(FStrProperty, Name);
+	P_FINISH;
+
+	P_NATIVE_BEGIN;
+	TArray<TPair<int64, FString>> Entries;
+	for (const int64 ModID : ModIDs)
+	{
+		Entries.Emplace(ModID, Name);
+	}
+	ZeroPayLifecycle::AppendEntries(ArrayProp, ArrayAddr, Entries);
+	P_NATIVE_END;
+}
+
+void UZeroPay_ModLifecycleLibrary::AppendModIDsToModInfoArray(TArray<int32>& ModInfos, const TArray<int64>& ModIDs, const FString& Name)
+{
+	check(0); // CustomThunk
+}
+
+bool UZeroPay_ModLifecycleLibrary::ReadModInfoProperty(UObject* Object, FName PropertyName, TArray<TPair<int64, FString>>& OutEntries)
+{
+	const FArrayProperty* Prop = Object ? FindFProperty<FArrayProperty>(Object->GetClass(), PropertyName) : nullptr;
+	if (!Prop)
+	{
+		return false;
+	}
+	ZeroPayLifecycle::ReadEntries(Prop, Prop->ContainerPtrToValuePtr<void>(Object), OutEntries);
+	return true;
+}
+
+bool UZeroPay_ModLifecycleLibrary::AppendModInfoProperty(UObject* Object, FName PropertyName, const TArray<TPair<int64, FString>>& Entries)
+{
+	const FArrayProperty* Prop = Object ? FindFProperty<FArrayProperty>(Object->GetClass(), PropertyName) : nullptr;
+	return Prop && ZeroPayLifecycle::AppendEntries(Prop, Prop->ContainerPtrToValuePtr<void>(Object), Entries);
+}
+
+/* >>> Helpers <<< */
+
+UZeroPay_GameInstance_r1* UZeroPay_ModLifecycleLibrary::GetZeroPayGameInstance(const UObject* WorldContextObject)
+{
+	if (const UZeroPay_GameInstance_r1* AsGI = Cast<UZeroPay_GameInstance_r1>(WorldContextObject))
+	{
+		return const_cast<UZeroPay_GameInstance_r1*>(AsGI);
+	}
+	const UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	return World ? World->GetGameInstance<UZeroPay_GameInstance_r1>() : nullptr;
+}
+
+UZeroPayMod_DefinitionDataAsset* UZeroPay_ModLifecycleLibrary::LoadModDefinition(int64 ModID)
+{
+	if (ModID <= 0)
+	{
+		return nullptr;
+	}
+	const FString Package = FString::Printf(TEXT("/Game/ZeroPayMods/UGC%lld/ZeroPayDefinition"), ModID);
+	if (!FPackageName::DoesPackageExist(Package))
+	{
+		return nullptr;
+	}
+	const FString ObjectPath = Package + TEXT(".ZeroPayDefinition");
+	return Cast<UZeroPayMod_DefinitionDataAsset>(StaticLoadObject(UZeroPayMod_DefinitionDataAsset::StaticClass(), nullptr, *ObjectPath, nullptr, LOAD_NoWarn | LOAD_Quiet));
+}
+
+FString UZeroPay_ModLifecycleLibrary::GetInstalledVersion(int64 ModID)
+{
+	if (const UZeroPay_PakEngine::FModContentRecord* Record = UZeroPay_PakEngine::Get()->FindContentRecord(ModID))
+	{
+		return Record->PinnedVersion; // the mounted copy
+	}
+	int64 FileID = 0, Date = 0, Flags = 0;
+	FString Version;
+	UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, FileID, Date, Version, Flags);
+	return Version;
+}
+
+bool UZeroPay_ModLifecycleLibrary::IsReleaseVersion(const FString& Version)
+{
+	return Version.StartsWith(ZeroPayLifecycle::ReleaseVersionPrefix);
+}
+
+bool UZeroPay_ModLifecycleLibrary::VersionsDiffer(const FString& ServerVersion, const FString& LocalVersion)
+{
+	// Only release versions identify the same release across platforms. Older uploads carry a per-platform upload
+	// time, which cannot be compared: those are accepted (as before version tracking).
+	return IsReleaseVersion(ServerVersion) && IsReleaseVersion(LocalVersion) && ServerVersion != LocalVersion;
+}
+
+void UZeroPay_ModLifecycleLibrary::RefreshSessionModContent(UWorld* World)
+{
+	if (AZeroPay_GameState_r1* GS = World ? World->GetGameState<AZeroPay_GameState_r1>() : nullptr)
+	{
+		GS->RefreshSessionModContent();
+	}
+}
+
+/* >>> Ownership <<< */
+
+bool UZeroPay_ModLifecycleLibrary::ClaimModContent(const UObject* WorldContextObject, const TArray<int64>& ModIDs, EZeroPayModContentRole Role, FString& OutError)
+{
+	OutError.Reset();
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (!GI)
+	{
+		OutError = TEXT("No ZeroPay game instance");
+		return false;
+	}
+	bool bAll = true;
+	for (const int64 ModID : ModIDs)
+	{
+		if (ModID <= 0)
+		{
+			continue;
+		}
+		FString Error;
+		if (!UZeroPay_PakEngine::Get()->ClaimModContent(ModID, ZeroPayLifecycle::OwnerKey(GI, Role), Error))
+		{
+			OutError += (OutError.IsEmpty() ? TEXT("") : TEXT("; ")) + Error;
+			bAll = false;
+		}
+	}
+	return bAll;
+}
+
+void UZeroPay_ModLifecycleLibrary::ReleaseModContent(const UObject* WorldContextObject, EZeroPayModContentRole Role)
+{
+	if (UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject))
+	{
+		UZeroPay_PakEngine::Get()->ReleaseOwner(ZeroPayLifecycle::OwnerKey(GI, Role));
+	}
+}
+
+FString UZeroPay_ModLifecycleLibrary::DescribeModContent()
+{
+	return UZeroPay_PakEngine::Get()->DescribeContent();
+}
+
+/* >>> Server transitions <<< */
+
+bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldContextObject, FString& OutReason)
+{
+	OutReason.Reset();
+	PendingRefusals.Reset();
+
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (!GI)
+	{
+		return true;
+	}
+	GI->bContentTransitionIsLobby = false;
+	GI->bContentTransitionAborted = false;
+
+	if (GI->LobbyState == EZeroPayLobbyState::Activating)
+	{
+		if (GI->bLobbyActivationCallPending)
+		{
+			GI->bLobbyActivationCallPending = false;
+			GI->bContentTransitionIsLobby = true;
+			return true; // the selected lobby's own transition
+		}
+		if (FPlatformTime::Seconds() - GI->LobbyActivationStartSeconds < 120.0)
+		{
+			OutReason = TEXT("The selected lobby is still being prepared; a match can start once it is ready.");
+			return false;
+		}
+		// The lobby's transition stopped without completing (download or verification error, reported above)
+		ZeroPayLifecycle::MarkLobbyFailed(GI, TEXT("its content could not be downloaded, verified or mounted (see the messages above)."));
+	}
+
+	FString StillWaiting;
+	if (!UZeroPay_PakEngine::Get()->FlushPendingReleases(StillWaiting))
+	{
+		OutReason = FString::Printf(TEXT("A new match cannot start yet: content released by the previous match (or a deselected lobby) is still unmounting: %s. Try again shortly; if it does not clear, something still references that content (see the log)."), *StillWaiting);
+		ZeroPayLifecycle::Report(OutReason, true);
+		return false;
+	}
+	return true;
+}
+
+bool UZeroPay_ModLifecycleLibrary::RequestModFileReplacement(int64 ModID, FString& OutReason)
+{
+	if (UZeroPay_PakEngine::Get()->CanReplaceModFiles(ModID, OutReason))
+	{
+		return true;
+	}
+	PendingRefusals.AddUnique(OutReason);
+	ZeroPayLifecycle::Report(FString::Printf(TEXT("[Mods] A newer version of UGC%lld is available on mod.io but is not used: %s"), ModID, *OutReason), true);
+	return false;
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::GetUnresolvedDependencies(const TArray<int64>& MainModIDs, const TArray<int64>& DependencyModIDs)
+{
+	TSet<int64> Known;
+	TArray<int64> Queue;
+	TArray<int64> ModIDs = MainModIDs;
+	ModIDs.Append(DependencyModIDs);
+	for (const int64 ModID : ModIDs)
+	{
+		if (ModID > 0 && !Known.Contains(ModID))
+		{
+			Known.Add(ModID);
+			Queue.Add(ModID);
+		}
+	}
+
+	TArray<int64> Unresolved;
+	for (int32 i = 0; i < Queue.Num(); ++i)
+	{
+		const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(Queue[i]); // mounted mods only
+		if (!Definition)
+		{
+			continue;
+		}
+		for (const FString& Dependency : Definition->Definition.UGCDependancies)
+		{
+			const int64 DepID = AZeroPay_UGCSupportUtils::GetUGCIdFromString(Dependency);
+			if (DepID > 0 && !Known.Contains(DepID))
+			{
+				Known.Add(DepID);
+				Queue.Add(DepID);
+				Unresolved.Add(DepID);
+			}
+		}
+	}
+	return Unresolved;
+}
+
+bool UZeroPay_ModLifecycleLibrary::CommitServerTravelContent(const UObject* WorldContextObject, const TArray<int64>& TravelModIDs, FString& OutReason)
+{
+	OutReason.Reset();
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	if (!GI)
+	{
+		return true;
+	}
+
+	// A transition that has already failed (ResetServer ran) never continues, even if a later callback arrives
+	if (GI->bContentTransitionAborted)
+	{
+		OutReason = TEXT("The transition was already stopped after an error (see the messages above).");
+		return false;
+	}
+
+	const bool bLobby = GI->bContentTransitionIsLobby && GI->LobbyState == EZeroPayLobbyState::Activating;
+
+	if (PendingRefusals.Num() > 0)
+	{
+		OutReason = FString::Printf(TEXT("%s was not started. %s No other version was used in its place."),
+			bLobby ? TEXT("The selected lobby") : TEXT("The match"), *FString::Join(PendingRefusals, TEXT(" ")));
+		PendingRefusals.Reset();
+		if (bLobby)
+		{
+			ZeroPayLifecycle::MarkLobbyFailed(GI, OutReason);
+		}
+		else
+		{
+			ZeroPayLifecycle::Report(OutReason, true);
+		}
+		return false;
+	}
+
+	TArray<int64> IDs;
+	for (const int64 ModID : TravelModIDs)
+	{
+		if (ModID > 0)
+		{
+			IDs.AddUnique(ModID);
+		}
+	}
+
+	if (bLobby)
+	{
+		const int64 LobbyID = GI->SelectedLobbyModID;
+		const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(LobbyID);
+		if (!Definition)
+		{
+			OutReason = FString::Printf(TEXT("UGC%lld has no ZeroPayDefinition."), LobbyID);
+		}
+		else if (!AZeroPay_UGCSupportUtils::HasTagCategory(Definition->Definition.ModCategoryFlags, EUGCTagCategory::Lobby))
+		{
+			OutReason = FString::Printf(TEXT("UGC%lld is not a lobby mod (its ZeroPayDefinition does not include the Lobby category)."), LobbyID);
+		}
+		else if (Definition->Definition.persistentlevel.IsNull())
+		{
+			OutReason = FString::Printf(TEXT("UGC%lld has no persistent level."), LobbyID);
+		}
+		else
+		{
+			FString ClaimError;
+			if (!ClaimModContent(WorldContextObject, IDs, EZeroPayModContentRole::SelectedLobby, ClaimError))
+			{
+				OutReason = FString::Printf(TEXT("its content could not be mounted (%s)."), *ClaimError);
+			}
+		}
+		if (!OutReason.IsEmpty())
+		{
+			ZeroPayLifecycle::MarkLobbyFailed(GI, OutReason);
+			return false;
+		}
+
+		GI->LobbyState = EZeroPayLobbyState::Active;
+		GI->SessionLobbyModID = LobbyID;
+		GI->ActiveLobbyModIDs = IDs;
+		GI->ActiveLobbyMap = Definition->Definition.persistentlevel.ToSoftObjectPath().GetLongPackageName();
+		GI->LastLobbyError.Reset();
+
+		TArray<FString> Versions;
+		for (const int64 ModID : IDs)
+		{
+			Versions.Add(FString::Printf(TEXT("UGC%lld '%s'"), ModID, *GetInstalledVersion(ModID)));
+		}
+		ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] Selected lobby mod UGC%lld is active (%s); its content is pinned to: %s"),
+			LobbyID, *GI->ActiveLobbyMap, *FString::Join(Versions, TEXT(", "))), false);
+	}
+	else
+	{
+		FString ClaimError;
+		if (!ClaimModContent(WorldContextObject, IDs, EZeroPayModContentRole::Gameplay, ClaimError))
+		{
+			OutReason = FString::Printf(TEXT("The match was not started: its content is not mounted (%s)."), *ClaimError);
+			ZeroPayLifecycle::Report(OutReason, true);
+			return false;
+		}
+	}
+
+	GI->bContentTransitionIsLobby = false;
+	RefreshSessionModContent(World);
+	return true;
+}
+
+void UZeroPay_ModLifecycleLibrary::ReleaseServerTravelContent(const UObject* WorldContextObject, const TArray<int64>& ModIDs)
+{
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (GI)
+	{
+		GI->bContentTransitionAborted = true;
+		ZeroPayLifecycle::MarkLobbyFailed(GI, TEXT("its content could not be downloaded, verified, mounted or loaded (see the messages above)."));
+		UZeroPay_PakEngine::Get()->ReleaseOwner(ZeroPayLifecycle::OwnerKey(GI, EZeroPayModContentRole::Gameplay));
+	}
+
+	// Mounted by the failed transition but not owned yet
+	for (const int64 ModID : ModIDs)
+	{
+		if (ModID > 0 && !UZeroPay_PakEngine::Get()->IsModOwned(ModID))
+		{
+			UZeroPay_PakEngine::Get()->UnmountPak(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+		}
+	}
+	RefreshSessionModContent(GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr);
+}
+
+void UZeroPay_ModLifecycleLibrary::AbortContentTransition(const UObject* WorldContextObject, const FString& Reason)
+{
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (!GI)
+	{
+		return;
+	}
+	GI->bContentTransitionAborted = true;
+	if (GI->bContentTransitionIsLobby && GI->LobbyState == EZeroPayLobbyState::Activating)
+	{
+		GI->bContentTransitionIsLobby = false;
+		ZeroPayLifecycle::MarkLobbyFailed(GI, FString::Printf(TEXT("its content could not be downloaded or verified (%s)."), *Reason.TrimStartAndEnd()));
+	}
+}
+
+void UZeroPay_ModLifecycleLibrary::ReleaseGameplayContent(const UObject* WorldContextObject)
+{
+	ReleaseModContent(WorldContextObject, EZeroPayModContentRole::Gameplay);
+	RefreshSessionModContent(GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr);
+}
+
+FString UZeroPay_ModLifecycleLibrary::GetLobbyDestinationMap(const UObject* WorldContextObject)
+{
+	const UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (GI && GI->LobbyState == EZeroPayLobbyState::Active && !GI->ActiveLobbyMap.IsEmpty())
+	{
+		return GI->ActiveLobbyMap;
+	}
+	return AZeroPay_GameMode_r1::GetServerLobbyMapName();
+}
+
+bool UZeroPay_ModLifecycleLibrary::IsSessionLobbyWorld(const UWorld* World)
+{
+	if (!World)
+	{
+		return false;
+	}
+	const FString Package = ZeroPayLifecycle::WorldPackage(World);
+	const UZeroPay_GameInstance_r1* GI = World->GetGameInstance<UZeroPay_GameInstance_r1>();
+	if (GI && !GI->ActiveLobbyMap.IsEmpty() && Package == GI->ActiveLobbyMap)
+	{
+		return true;
+	}
+	const int64 WorldModID = ZeroPayLifecycle::ModIDFromPackage(Package);
+	if (WorldModID > 0)
+	{
+		return (GI && GI->SessionLobbyModID == WorldModID) || IsLobbyMod(WorldModID);
+	}
+	return ZeroPayLifecycle::IsStandardLobbyWorld(World);
+}
+
+bool UZeroPay_ModLifecycleLibrary::IsMatchLevel(const UWorld* World)
+{
+	return World && UZeroPay_PakEngineLibrary::IsUGCLevel(World) && !IsSessionLobbyWorld(World);
+}
+
+/* >>> Lobby selection <<< */
+
+bool UZeroPay_ModLifecycleLibrary::SelectLobby(const UObject* WorldContextObject, int64 LobbyModID, const FString& Source, FString& OutMessage)
+{
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	if (!GI)
+	{
+		OutMessage = TEXT("No ZeroPay game instance");
+		return false;
+	}
+	LobbyModID = FMath::Max<int64>(LobbyModID, 0);
+	if ((GI->LobbyState == EZeroPayLobbyState::Active || GI->LobbyState == EZeroPayLobbyState::Activating) && LobbyModID != GI->SelectedLobbyModID)
+	{
+		OutMessage = TEXT("A lobby is already selected for this session; a different lobby is used from the next server start (or hosted session).");
+		return false;
+	}
+	GI->SelectedLobbyModID = LobbyModID;
+	GI->SelectedLobbySource = Source;
+	if (GI->LobbyState != EZeroPayLobbyState::Active && GI->LobbyState != EZeroPayLobbyState::Activating)
+	{
+		GI->LobbyState = EZeroPayLobbyState::Standard;
+		GI->bLobbyActivationAttempted = false;
+		GI->LastLobbyError.Reset();
+	}
+	OutMessage = LobbyModID == 0 ? TEXT("Standard ZeroPay lobby selected") : FString::Printf(TEXT("Lobby mod UGC%lld selected"), LobbyModID);
+	ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] %s (%s)"), *OutMessage, *Source), false);
+	return true;
+}
+
+int64 UZeroPay_ModLifecycleLibrary::GetSelectedLobbyModID(const UObject* WorldContextObject)
+{
+	const UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	return GI ? GI->SelectedLobbyModID : 0;
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::GetInstalledLobbyMods(TArray<FString>& OutNames)
+{
+	TArray<int64> Result;
+	OutNames.Reset();
+	TArray<FString> Folders;
+	IFileManager::Get().FindFiles(Folders, *(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Mods")) / TEXT("*")), false, true);
+	Folders.Sort();
+	for (const FString& Folder : Folders)
+	{
+		if (!Folder.IsNumeric())
+		{
+			continue;
+		}
+		const int64 ModID = FCString::Strtoi64(*Folder, nullptr, 10);
+		int64 FileID = 0, Date = 0, Flags = 0;
+		FString Version;
+		if (UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, FileID, Date, Version, Flags)
+			&& (Flags & (1LL << static_cast<int32>(EUGCTagCategory::Lobby))) != 0)
+		{
+			FString Name, Summary, Author;
+			int64 F = 0, D = 0, S = 0, R = 0, C = 0;
+			TArray<FString> Meta;
+			UZeroPay_ModEngine::ReadModStateFile(ModID, Name, F, D, S, Summary, Author, R, C, Meta);
+			Result.Add(ModID);
+			OutNames.Add(Name.IsEmpty() ? FString::Printf(TEXT("UGC%lld"), ModID) : Name);
+		}
+	}
+	return Result;
+}
+
+bool UZeroPay_ModLifecycleLibrary::IsLobbyMod(int64 ModID)
+{
+	if (ModID <= 0)
+	{
+		return false;
+	}
+	int64 FileID = 0, Date = 0, Flags = 0;
+	FString Version;
+	if (UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, FileID, Date, Version, Flags)
+		&& (Flags & (1LL << static_cast<int32>(EUGCTagCategory::Lobby))) != 0)
+	{
+		return true;
+	}
+	if (UZeroPay_PakEngine::Get()->IsModMounted(ModID))
+	{
+		const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(ModID);
+		return Definition && AZeroPay_UGCSupportUtils::HasTagCategory(Definition->Definition.ModCategoryFlags, EUGCTagCategory::Lobby);
+	}
+	return false;
+}
+
+void UZeroPay_ModLifecycleLibrary::AdvertiseLobbyContent(UWorld* World)
+{
+	UZeroPay_GameInstance_r1* GI = World ? World->GetGameInstance<UZeroPay_GameInstance_r1>() : nullptr;
+	if (!GI)
+	{
+		return;
+	}
+
+	// Advertise the lobby content in the session (late joiners mount it with the match content)
+	if (GI->LobbyState == EZeroPayLobbyState::Active && GI->ActiveLobbyModIDs.Num() > 0)
+	{
+		TArray<TPair<int64, FString>> Existing;
+		ReadModInfoProperty(GI, ZeroPayLifecycle::GameInstanceModIDsProperty, Existing);
+		for (const TPair<int64, FString>& Entry : Existing)
+		{
+			if (GI->ActiveLobbyModIDs.Contains(Entry.Key) && !Entry.Value.IsEmpty())
+			{
+				GI->LobbyModNames.Add(Entry.Key, Entry.Value);
+			}
+		}
+		TArray<TPair<int64, FString>> Add;
+		for (const int64 ModID : GI->ActiveLobbyModIDs)
+		{
+			const FString* Name = GI->LobbyModNames.Find(ModID);
+			Add.Emplace(ModID, Name ? *Name : FString::Printf(TEXT("UGC%lld"), ModID));
+		}
+		AppendModInfoProperty(GI, ZeroPayLifecycle::GameInstanceModIDsProperty, Add);
+	}
+}
+
+void UZeroPay_ModLifecycleLibrary::HandleServerLevelInitialised(AActor* ServerLogic)
+{
+	UWorld* World = ServerLogic ? ServerLogic->GetWorld() : nullptr;
+	UZeroPay_GameInstance_r1* GI = World ? World->GetGameInstance<UZeroPay_GameInstance_r1>() : nullptr;
+	if (!GI)
+	{
+		return;
+	}
+
+	// Start the selected lobby, once per selection, from the standard lobby
+	if (GI->SelectedLobbyModID > 0 && GI->LobbyState == EZeroPayLobbyState::Standard && !GI->bLobbyActivationAttempted
+		&& ZeroPayLifecycle::IsStandardLobbyWorld(World))
+	{
+		GI->bLobbyActivationAttempted = true;
+		GI->LobbyState = EZeroPayLobbyState::Activating;
+		GI->LobbyActivationStartSeconds = FPlatformTime::Seconds();
+		const int64 LobbyID = GI->SelectedLobbyModID;
+		ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] Preparing the selected lobby mod UGC%lld (%s)"), LobbyID, *GI->SelectedLobbySource), false);
+
+		TWeakObjectPtr<AActor> WeakLogic(ServerLogic);
+		TWeakObjectPtr<UZeroPay_GameInstance_r1> WeakGI(GI);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakLogic, WeakGI, LobbyID]()
+		{
+			UZeroPay_GameInstance_r1* LobbyGI = WeakGI.Get();
+			if (!LobbyGI || LobbyGI->LobbyState != EZeroPayLobbyState::Activating)
+			{
+				return;
+			}
+			LobbyGI->bLobbyActivationCallPending = true;
+			if (!ZeroPayLifecycle::CallExecuteLobbyMigration(WeakLogic.Get(), LobbyID, FString::Printf(TEXT("Lobby UGC%lld"), LobbyID)))
+			{
+				LobbyGI->bLobbyActivationCallPending = false;
+				ZeroPayLifecycle::MarkLobbyFailed(LobbyGI, TEXT("the server logic could not start it (ExecuteLobbyMigration not found)."));
+			}
+		}), 1.0f, false);
+	}
+}
+
+UComboBoxString* UZeroPay_ModLifecycleLibrary::CreateHostedLobbyChoice(UUserWidget* Menu, FVector2D Position, FVector2D Size)
+{
+	if (!Menu || !Menu->WidgetTree)
+	{
+		return nullptr;
+	}
+	UPanelWidget* Root = Cast<UPanelWidget>(Menu->GetRootWidget());
+	if (!Root)
+	{
+		UE_LOG(LogZeroPay, Warning, TEXT("[Lobby] %s has no root panel, the hosted lobby choice is not shown"), *Menu->GetName());
+		return nullptr;
+	}
+	UZeroPayHostedLobbyChoice* Choice = Menu->WidgetTree->ConstructWidget<UZeroPayHostedLobbyChoice>(UZeroPayHostedLobbyChoice::StaticClass(), TEXT("cbox_HostedLobby"));
+	UPanelSlot* PanelSlot = Root->AddChild(Choice);
+	if (UCanvasPanelSlot* CanvasSlot = Cast<UCanvasPanelSlot>(PanelSlot))
+	{
+		// Position is the offset from the bottom centre of the menu panel
+		CanvasSlot->SetAnchors(FAnchors(0.5f, 1.0f));
+		CanvasSlot->SetAlignment(FVector2D(0.5f, 1.0f));
+		CanvasSlot->SetAutoSize(false);
+		CanvasSlot->SetPosition(Position);
+		CanvasSlot->SetSize(Size);
+	}
+	Choice->Populate();
+	return Choice;
+}
+
+void UZeroPayHostedLobbyChoice::Populate()
+{
+	OnSelectionChanged.RemoveDynamic(this, &UZeroPayHostedLobbyChoice::HandleSelectionChanged);
+	ClearOptions();
+	LobbyModIDs.Reset();
+
+	TArray<FString> Names;
+	const TArray<int64> IDs = UZeroPay_ModLifecycleLibrary::GetInstalledLobbyMods(Names);
+	AddOption(TEXT("Lobby: Standard ZeroPay lobby"));
+	LobbyModIDs.Add(0);
+	for (int32 Index = 0; Index < IDs.Num(); ++Index)
+	{
+		AddOption(FString::Printf(TEXT("Lobby: %s"), Names.IsValidIndex(Index) && !Names[Index].IsEmpty() ? *Names[Index] : *FString::Printf(TEXT("UGC%lld"), IDs[Index])));
+		LobbyModIDs.Add(IDs[Index]);
+	}
+
+	// Show the current selection; a selected lobby that is no longer installed falls back to the standard lobby
+	const int64 Selected = UZeroPay_ModLifecycleLibrary::GetSelectedLobbyModID(this);
+	const int32 SelectedIndex = FMath::Max(LobbyModIDs.IndexOfByKey(Selected), 0);
+	SetSelectedIndex(SelectedIndex);
+	if (LobbyModIDs[SelectedIndex] != Selected)
+	{
+		FString Message;
+		UZeroPay_ModLifecycleLibrary::SelectLobby(this, 0, TEXT("HostedSession"), Message);
+	}
+	SetVisibility(IDs.Num() > 0 ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	OnSelectionChanged.AddDynamic(this, &UZeroPayHostedLobbyChoice::HandleSelectionChanged);
+}
+
+void UZeroPayHostedLobbyChoice::HandleSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
+{
+	const int32 Index = GetSelectedIndex();
+	if (!LobbyModIDs.IsValidIndex(Index))
+	{
+		return;
+	}
+	FString Message;
+	UZeroPay_ModLifecycleLibrary::SelectLobby(this, LobbyModIDs[Index], TEXT("HostedSession"), Message);
+}
+
+UZeroPayMod_SubscribedMod* UZeroPay_ModLifecycleLibrary::FindInstalledMod(UObject* Outer, int64 ModID)
+{
+	if (ModID <= 0)
+	{
+		return nullptr;
+	}
+	for (UZeroPayMod_SubscribedMod* Mod : UZeroPay_ModEngine::InitInstalledMods(Outer ? Outer : GetTransientPackage()))
+	{
+		if (Mod && Mod->mod_id == ModID)
+		{
+			return Mod;
+		}
+	}
+	return nullptr;
+}
+
+FZeroPaySimpleMeta UZeroPay_ModLifecycleLibrary::ApplyConfigOptionValue(const FZeroPaySimpleMeta& Option, const TArray<FZeroPay_GameMode_ConfigOption>& Values)
+{
+	FZeroPaySimpleMeta Result = Option;
+	for (const FZeroPay_GameMode_ConfigOption& Value : Values)
+	{
+		if (Value.VariableName.ToString().Equals(Option.Name, ESearchCase::IgnoreCase))
+		{
+			Result.DefaultValue = Value.Value;
+			break;
+		}
+	}
+	return Result;
+}
+
+bool UZeroPay_ModLifecycleLibrary::ConfigOptionsMatch(const TArray<FZeroPaySimpleMeta>& Shown, const TArray<FZeroPay_GameMode_ConfigOption>& Values)
+{
+	for (const FZeroPay_GameMode_ConfigOption& Value : Values)
+	{
+		const FZeroPaySimpleMeta* Option = Shown.FindByPredicate([&Value](const FZeroPaySimpleMeta& Meta)
+		{
+			return Meta.Name.Equals(Value.VariableName.ToString(), ESearchCase::IgnoreCase);
+		});
+		if (!Option || !Option->DefaultValue.Equals(Value.Value, ESearchCase::IgnoreCase))
+		{
+			return false;
+		}
+	}
+	return true;
+}

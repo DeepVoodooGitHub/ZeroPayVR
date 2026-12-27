@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "AdvancedFriendsGameInstance.h"
+#include "VR/ZeroPay_GameState_r1.h"
 #include "ZeroPay_GameInstance_r1.generated.h"
 
 /**
@@ -13,6 +14,16 @@
 class UWorld;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FZeroPayMapLoaded, UWorld*, LoadedWorld);
+
+/* ZeroPay (2026-12-27): state of the selected lobby for the current server configuration / hosted session */
+UENUM(BlueprintType)
+enum class EZeroPayLobbyState : uint8
+{
+	Standard	UMETA(DisplayName = "Standard ZeroPay lobby"),
+	Activating	UMETA(DisplayName = "Selected lobby mod being prepared"),
+	Active		UMETA(DisplayName = "Selected lobby mod active"),
+	Failed		UMETA(DisplayName = "Selected lobby mod failed (standard lobby in use)")
+};
 
 UCLASS()
 class ZEROPAYMOD_API UZeroPay_GameInstance_r1 : public UAdvancedFriendsGameInstance
@@ -32,6 +43,55 @@ public:
 	UPROPERTY(BlueprintAssignable, BlueprintCallable, Category = "ZeroPay|Travel")
 	FZeroPayMapLoaded OnServerMapLoaded;
 
+	/* >>> Selected lobby (ZeroPay, 2026-12-27; see ZeroPay_ModLifecycle.h) <<< */
+
+	// The lobby chosen for this server configuration or hosted session (0 = the standard ZeroPay lobby). A saved
+	// selection only: it does not download, mount or travel by itself.
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	int64 SelectedLobbyModID = 0;
+
+	// Where the selection came from ("ServerConfiguration", "HostedSession")
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	FString SelectedLobbySource;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	EZeroPayLobbyState LobbyState = EZeroPayLobbyState::Standard;
+
+	// The selected lobby mod and its lobby dependencies, mounted and pinned while it is active
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	TArray<int64> ActiveLobbyModIDs;
+
+	// Long package name of the active custom lobby level (empty for the standard lobby)
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	FString ActiveLobbyMap;
+
+	// Why the selected lobby could not be used (empty when it did not fail)
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	FString LastLobbyError;
+
+	// The lobby mod of the session (server: while active; client: as the server reports it). 0 = standard lobby.
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Lobby")
+	int64 SessionLobbyModID = 0;
+
+	// SERVER: the content transition in progress (ExecuteLobbyMigration .. AttemptServerTravelEvent)
+	bool bContentTransitionIsLobby = false;
+	bool bContentTransitionAborted = false;
+
+	bool bLobbyActivationAttempted = false;
+	bool bLobbyActivationCallPending = false;
+	double LobbyActivationStartSeconds = 0.0;
+	TMap<int64, FString> LobbyModNames;
+
+	// Owner identity of this game instance in the process-wide mount ownership
+	FString GetContentOwnerId() const;
+
+	// SERVER: what SessionModContent should hold (lobby + gameplay content this game instance owns)
+	void BuildSessionModContent(TArray<FZeroPaySessionModContent>& OutContent, int64& OutLobbyModID) const;
+	// CLIENT: keep, mount and release content to match the server's session; report version mismatches
+	void HandleSessionModContent(UWorld* World, const TArray<FZeroPaySessionModContent>& Content, int64 LobbyModID);
+	// Left the session (main menu, standalone): release everything and forget the active lobby
+	void HandleSessionLeft();
+
 protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "ZeroPay|Travel", meta = (DisplayName = "On Client Map Loaded"))
 	void K2_OnClientMapLoaded(UWorld* LoadedWorld);
@@ -41,6 +101,9 @@ protected:
 
 private:
 	void HandlePostLoadMap(UWorld* LoadedWorld);
+	void ReadServerLobbyConfiguration();
 
 	FDelegateHandle PostLoadMapHandle;
+	FTimerHandle ContentRouteTimer;
+	FString LastReportedVersionMismatch;
 };

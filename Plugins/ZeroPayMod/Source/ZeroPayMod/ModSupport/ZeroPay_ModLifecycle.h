@@ -1,0 +1,186 @@
+// (c) Ginger Ninja Games Ltd
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "Pak/ZeroPay_PakEngine.h"
+#include "Components/ComboBoxString.h"
+#include "ModSupport/ModUpload/ZeroPay_AlnumMetaCodecLibrary.h"
+#include "VR/GameMode/ZeroPay_GameMode_ConfigOption.h"
+#include "ZeroPay_ModLifecycle.generated.h"
+
+class UZeroPay_GameInstance_r1;
+class UZeroPayMod_DefinitionDataAsset;
+class UZeroPayMod_SubscribedMod;
+
+/*
+ * ZeroPay mod lifecycle (2026-12-27). Architecture and rules: Docs/ZeroPay_CustomLobbies_ModLifecycle.md.
+ *
+ *  - Selected lobby mod + lobby dependencies: mounted when the lobby is selected (server configuration "LobbyModID",
+ *    or the host's choice for a hosted session), owned in the SelectedLobby role and pinned to the mounted version
+ *    until the lobby is deselected (server restart / hosted session ends). Never updated while selected.
+ *  - Gameplay mods + gameplay dependencies: mounted per match, owned in the Gameplay role, released when the match
+ *    returns to the lobby. Content still owned by the lobby stays mounted (shared dependencies).
+ *  - A pak is unmounted only when no owner is left and nothing uses its content; it is never force-unmounted. A new
+ *    match is refused while a release is still waiting, and files of a mounted mod are never replaced.
+ *  - Release versions: uploads made by the ZeroPay upload pipeline carry one "zp-r1:<time>" version on every
+ *    platform file, so a client can tell whether it has the same release as the server.
+ */
+UCLASS()
+class ZEROPAYMOD_API UZeroPay_ModLifecycleLibrary : public UBlueprintFunctionLibrary
+{
+	GENERATED_BODY()
+
+public:
+	/* >>> Mod info arrays (STRUCT_ZP_ModIoInfo or any struct with an int64 "ModID" field) <<< */
+
+	UFUNCTION(BlueprintPure, CustomThunk, Category = "ZeroPay|Mod Lifecycle", meta = (ArrayParm = "ModInfos", DisplayName = "Mod IDs From Mod Info Array"))
+	static TArray<int64> ModIDsFromModInfoArray(const TArray<int32>& ModInfos);
+	DECLARE_FUNCTION(execModIDsFromModInfoArray);
+
+	// Adds the given mods (that are not in it yet) to a mod info array, named Name
+	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ZeroPay|Mod Lifecycle", meta = (ArrayParm = "ModInfos", ArrayTypeDependentParams = "ModInfos"))
+	static void AppendModIDsToModInfoArray(UPARAM(ref) TArray<int32>& ModInfos, const TArray<int64>& ModIDs, const FString& Name);
+	DECLARE_FUNCTION(execAppendModIDsToModInfoArray);
+
+	/* >>> Ownership <<< */
+
+	// Claims mounted mods for this game instance in a role. Fails (listing them) for mods that are not mounted.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool ClaimModContent(const UObject* WorldContextObject, const TArray<int64>& ModIDs, EZeroPayModContentRole Role, FString& OutError);
+
+	// Releases everything this game instance owns in a role; content nobody owns any more is unmounted once unused
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static void ReleaseModContent(const UObject* WorldContextObject, EZeroPayModContentRole Role);
+
+	// Mounted paks, their owners, pinned versions and pending releases (diagnostics)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static FString DescribeModContent();
+
+	/* >>> Server: match and lobby content transitions (BP_ZP_ServerLogic) <<< */
+
+	// Start of ExecuteLobbyMigration. False (with the reason) when a new match must not start yet: content released
+	// by the previous match or a deselected lobby is still unmounting.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool BeginContentTransition(const UObject* WorldContextObject, FString& OutReason);
+
+	// BPO_ModioEngine.AddModToDownload: false (with the reason) when the mod's files must not be replaced (part of the
+	// selected lobby, or still mounted). The refusal is remembered and stops the transition at CommitServerTravelContent.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
+	static bool RequestModFileReplacement(int64 ModID, FString& OutReason);
+
+	// Mods referenced (transitively) by the ZeroPayDefinitions of the given, mounted mods that are in neither list yet
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
+	static TArray<int64> GetUnresolvedDependencies(const TArray<int64>& MainModIDs, const TArray<int64>& DependencyModIDs);
+
+	// AttemptServerTravelEvent, before clients are told: refuses the transition if an update was refused, validates a
+	// selected lobby, then claims the content (SelectedLobby while the lobby is being activated, Gameplay otherwise).
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool CommitServerTravelContent(const UObject* WorldContextObject, const TArray<int64>& TravelModIDs, FString& OutReason);
+
+	// ResetServer (failed transition): releases the gameplay content and any listed mod nobody owns. A selected lobby
+	// that was being activated is marked failed, so the standard lobby is used and the activation is not retried.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static void ReleaseServerTravelContent(const UObject* WorldContextObject, const TArray<int64>& ModIDs);
+
+	// ServerLogic UpdateUI, error status (a download or verification failed): the transition in progress is stopped
+	// and never continues. A selected lobby that was being activated is marked failed (standard lobby, no retry).
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static void AbortContentTransition(const UObject* WorldContextObject, const FString& Reason);
+
+	// End of a match (ReturnToLobby / ReleaseTravelMods): releases the gameplay content, keeps the lobby's
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static void ReleaseGameplayContent(const UObject* WorldContextObject);
+
+	// Where matches return to: the active custom lobby level, or the standard ZeroPay lobby
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static FString GetLobbyDestinationMap(const UObject* WorldContextObject);
+
+	// True if the world is this session's lobby (the active custom lobby, or the standard lobby otherwise)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static bool IsSessionLobbyWorld(const UWorld* World);
+
+	// True if the world is a match level from a mod (a UGC level that is not this session's lobby)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static bool IsMatchLevel(const UWorld* World);
+
+	/* >>> Lobby selection <<< */
+
+	// Selects the lobby for the next hosted session (0 = standard). A saved choice: nothing is downloaded or mounted
+	// until the session starts in the standard lobby. Ignored while a selected lobby is active.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool SelectLobby(const UObject* WorldContextObject, int64 LobbyModID, const FString& Source, FString& OutMessage);
+
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static int64 GetSelectedLobbyModID(const UObject* WorldContextObject);
+
+	// Installed mods whose mod.io tags include "Lobby"
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
+	static TArray<int64> GetInstalledLobbyMods(TArray<FString>& OutNames);
+
+	// Hosted sessions: adds the lobby choice (standard lobby + installed lobby mods) to a menu panel. Changing it
+	// selects the lobby for the next hosted session. Hidden when no lobby mod is installed. Returns the combo box.
+	// On a canvas root, Position is the offset from the bottom centre; other panels append it.
+	/* >>> Lobby panels (restoring the host's previous selection; nothing is downloaded, mounted or launched) <<< */
+
+	// The installed mod (Saved/Mods state) with this ID, or null
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
+	static UZeroPayMod_SubscribedMod* FindInstalledMod(UObject* Outer, int64 ModID);
+
+	// The option with its value replaced by the matching entry of Values (by name), if there is one
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static FZeroPaySimpleMeta ApplyConfigOptionValue(const FZeroPaySimpleMeta& Option, const TArray<FZeroPay_GameMode_ConfigOption>& Values);
+
+	// True if every option in Values is shown with the same value (by name, case-insensitive)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static bool ConfigOptionsMatch(const TArray<FZeroPaySimpleMeta>& Shown, const TArray<FZeroPay_GameMode_ConfigOption>& Values);
+
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
+	static UComboBoxString* CreateHostedLobbyChoice(UUserWidget* Menu, FVector2D Position, FVector2D Size);
+
+	// True if the mod is a lobby mod (installed copy tagged "Lobby", or mounted definition with the Lobby category)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
+	static bool IsLobbyMod(int64 ModID);
+
+	// InitialiseZeroPayVR (server), before the server logic is spawned: adds the active lobby's content to the mods the
+	// session advertises (the game instance's ModIDs), so late joiners get the lobby with the match content
+	static void AdvertiseLobbyContent(UWorld* World);
+
+	// InitialiseZeroPayVR (server), after the server logic is spawned: in the standard lobby, starts the selected lobby
+	// once per selection (falls back to the standard lobby on failure, never retries in a loop)
+	static void HandleServerLevelInitialised(AActor* ServerLogic);
+
+	/* >>> Helpers <<< */
+	static UZeroPay_GameInstance_r1* GetZeroPayGameInstance(const UObject* WorldContextObject);
+	static UZeroPayMod_DefinitionDataAsset* LoadModDefinition(int64 ModID);
+	static FString GetInstalledVersion(int64 ModID);
+	static bool IsReleaseVersion(const FString& Version);
+	static bool VersionsDiffer(const FString& ServerVersion, const FString& LocalVersion);
+	static void RefreshSessionModContent(UWorld* World);
+
+	// Reads / appends the (ModID, Name) entries of a mod info array property on an object (e.g. the game instance's
+	// "ModIDs" Blueprint variable)
+	static bool ReadModInfoProperty(UObject* Object, FName PropertyName, TArray<TPair<int64, FString>>& OutEntries);
+	static bool AppendModInfoProperty(UObject* Object, FName PropertyName, const TArray<TPair<int64, FString>>& Entries);
+
+private:
+	static TArray<FString> PendingRefusals;
+};
+
+// The hosted-session lobby choice (see UZeroPay_ModLifecycleLibrary::CreateHostedLobbyChoice)
+UCLASS()
+class ZEROPAYMOD_API UZeroPayHostedLobbyChoice : public UComboBoxString
+{
+	GENERATED_BODY()
+
+public:
+	void Populate();
+
+	UPROPERTY()
+	TArray<int64> LobbyModIDs;
+
+private:
+	UFUNCTION()
+	void HandleSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
+};

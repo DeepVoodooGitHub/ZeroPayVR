@@ -1,6 +1,7 @@
 // (c) Ginger Ninja Games Ltd
 
 #include "Support/ZeroPay_MiscSupportUtils.h"
+#include "ModSupport/ZeroPay_ModLifecycle.h"
 #include "GameFramework/Character.h"
 #include "ZeroPayMod.h"
 #include "Debug/ZeroPay_InternalDebug.h"
@@ -112,10 +113,17 @@ void AZeroPay_MiscSupportUtils::InitialiseZeroPayVR(AActor* target)
 		SpawnInfo.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 		SpawnInfo.ObjectFlags |= RF_Transient;
 		FTransform spawnTransform = FTransform::Identity;
+		// ZeroPay (2026-12-27): the session advertises the selected lobby's content too (the server logic publishes it
+		// when it begins play, during the spawn below)
+		UZeroPay_ModLifecycleLibrary::AdvertiseLobbyContent(target->GetWorld());
 		AActor* ServerLogicBP = target->GetWorld()->SpawnActor(ZeroPayVRBPClass, &spawnTransform, SpawnInfo);
 		// Tell server to init itself after spawning
 		FOutputDeviceNull ar;
 		ServerLogicBP->CallFunctionByNameWithArguments(TEXT("InitialiseServer"), ar, NULL, true);
+
+		// ZeroPay (2026-12-27): start the selected lobby (once per selection) when this is the standard lobby
+		if (ServerLogicBP != nullptr)
+			UZeroPay_ModLifecycleLibrary::HandleServerLevelInitialised(ServerLogicBP);
 
 		if (ServerLogicBP != nullptr)
 			UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, TEXT("       Completed."));

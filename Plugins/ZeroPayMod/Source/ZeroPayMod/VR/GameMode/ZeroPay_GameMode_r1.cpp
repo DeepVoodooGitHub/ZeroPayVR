@@ -4,6 +4,7 @@
 #include "ZeroPayMod.h"
 #include "GameMapsSettings.h"
 #include "Misc/PackageName.h"
+#include "ModSupport/ZeroPay_ModLifecycle.h"
 
 
 void AZeroPay_GameMode_r1::PostInitializeComponents()
@@ -131,9 +132,8 @@ FString AZeroPay_GameMode_r1::GetServerLobbyMapName()
 
 bool AZeroPay_GameMode_r1::IsServerLobbyLevel() const
 {
-    const UWorld* World = GetWorld();
-    // GetMapName strips the PIE prefix
-    return World && UWorld::RemovePIEPrefix(World->GetMapName()) == GetServerLobbyMapName();
+    // ZeroPay (2026-12-27): this session's lobby - the active custom lobby, or the standard lobby
+    return UZeroPay_ModLifecycleLibrary::IsSessionLobbyWorld(GetWorld());
 }
 
 bool AZeroPay_GameMode_r1::BeginLevelEndTransition()
