@@ -307,8 +307,8 @@ validation have not recurred since their repairs.
     an unstyled run-time combo box. Fixed in the 2026-12-27 focused review (section 10 of that doc): Linux paks for
     Windows listen hosts, "latest file" selection, the category flag helpers, lost `category_flags`. Still open:
     `date_updated` in `state.json` is the local install time (so older installs without a `file_id` stay
-    "unverified" until reinstalled); after a failed server transition the already-mounted pak stays mounted without
-    an owner until the next transition reuses or releases it.
+    "unverified" until reinstalled). Fixed afterwards (section 10.3c): paks mounted only for a failed transition are
+    released. Deferred by decision: configurable lobby-specific settings (must be separate from gameplay settings).
 11. **Installed-mod type filter compares enum names with combo labels (recorded 2026-12-27; pre-existing; not
     repaired).** The workshop's installed-mod filter compares `EUGCTagCategory` names (`FullMod`, `GameMode`,
     `CharacterBodyLayout`) with the type combo labels / mod.io tag names (`Full-Mod`, `Game-Mode`, `BodyLayout`), so

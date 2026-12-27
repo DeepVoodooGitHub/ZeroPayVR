@@ -197,7 +197,9 @@ activation and travel, platform files, Quest.
 * Listen host (Windows) with a lobby mod chosen in the main menu.
 * Packaged startup with a lobby mod whose mod.io lookup fails: lobby still listed (state kept).
 * Deferred, not implemented: fetching an older pinned file by `file_id` for clients (mismatches are reported
-  instead); lobby rotation scheduler; styled hosted-lobby control in the designer.
+  instead); lobby rotation scheduler; styled hosted-lobby control in the designer; configurable lobby-specific
+  settings (decision 2026-12-27: deferred; when added they must be a separate lobby settings set, not the gameplay
+  `ModSettingsStruct`; a Lobby-only mod without a settings struct is the supported form for now).
 * Fixed in the focused review (§10): Linux paks requested by Windows listen hosts; "latest file" selection;
   `HasUGCTagCategoryFlag` / `SetUGCTagCategoryFlag` bit handling; server downloads dropping `category_flags`.
 * Pre-existing, recorded only: `UpdateModStateFileViaModInfo` stores the current time as `date_updated`; the
@@ -263,8 +265,8 @@ activation and travel, platform files, Quest.
   `ModCategoryFlags` bitmask (`BitmaskEnum = EUGCTagCategory`), where Lobby is bit 13 (8192).
 * Validation (`EUW_ZP_ModioWindow.ValidateMod`, run on the live window with a temporary definition copied from
   UGC5199871, removed afterwards): Lobby only, no settings struct → **pass** (Full-Mod not required); Lobby only
-  with a `ModSettingsStruct` → refused ("only supported in Game-Modes, Full-mods…"; lobby options are not
-  configurable, so this is intended); Full-Mod + Lobby with settings → pass. The same function gates upload.
+  with a `ModSettingsStruct` → refused ("only supported in Game-Modes, Full-mods…"; lobby settings are deferred
+  and must later be separate from gameplay settings, §9); Full-Mod + Lobby with settings → pass. The same function gates upload.
 * Tags for submission: `Upload EventGraph` feeds `SubmitModChanges.InTags` from
   `BuildModCategoryArrayFromFlags(Definition.ModCategoryFlags)`: 8192 → `["Lobby"]`, 8193 → `["Full-Mod", "Lobby"]`.
   Mod creation itself (`AddModWithLogo`) sends no tags; they are set by this edit call.
@@ -284,6 +286,39 @@ activation and travel, platform files, Quest.
   existing main-mods step, so the transitive "Missing" branch of the new node was verified by wiring and by the
   fixture tests of `GetUnresolvedDependencies`, not by a live run.
 * Empty travel list: All Resolved → "Could not find any valid workshop items that contained a level", reset to lobby.
+
+### 10.3c Failed-transition cleanup (after the review commits)
+
+* Found in 10.3b: after the failed transition the TDM pak stayed mounted with no owner (`owners=[]`), because the
+  error path (`AbortContentTransition`) only stopped the transition and the pak was not yet claimed.
+* Rule: `BeginContentTransition` records the mods mounted at that moment (`ContentTransitionMountBaseline` on the
+  game instance). When the transition fails, every pak mounted **since** then that **nobody owns** is released
+  (`ZeroPayLifecycle::ReleaseTransitionLeftovers`). Mods mounted before the transition (the selected lobby, its
+  dependencies, anything else) and every owned mod are left alone. The release goes through `UnmountPak`, which
+  waits until no package of the mod is loaded, so nothing in use is force-unmounted.
+* Failure points that release: `AbortContentTransition` (download/verify error), `ReleaseServerTravelContent`
+  (ResetServer), `CommitServerTravelContent` refusals (pending refusals, lobby validation, match claim failure; a
+  refused match claim also drops the gameplay claims it had just made, `ReleaseOwner` with the earlier set kept).
+  A pak mounted by a late download callback after the abort is released by the next `BeginContentTransition`.
+  A committed transition clears the baseline, so a stale abort afterwards releases nothing. A lobby activation still
+  in progress is never touched by a refused match request.
+* PIE test with temporary fixture paks (UnrealPak, ids 99920051–55 under `Saved/Mods`, removed afterwards;
+  dedicated server + 2 clients, Office lobby; no real cooked pak migration):
+  | Case | Result |
+  |---|---|
+  | Lobby L + dependency S claimed as SelectedLobby; transition mounts S again + new N; abort | N released; L, S kept with their lobby owners |
+  | Mount N; commit [N, unmounted id] (claim fails) | refused; N's gameplay claim dropped, N released; L, S kept |
+  | Mount N; ResetServer path (`ReleaseServerTravelContent`) | N released; lobby kept |
+  | Abort, then a late mount N2; next `BeginContentTransition` | N2 released at the next begin; begin succeeded |
+  | Successful commit [M, S]; stale abort afterwards | nothing released; M gameplay-owned, S lobby + gameplay |
+  | Match end (`ReleaseGameplayContent`) | M released (clients' claims too, via `SessionModContent`); S kept by the lobby |
+  | Lobby released, session content refreshed | 0 paks mounted, 0 releases pending |
+* Version identity: automation test `ZeroPay.ModLifecycle.VersionIdentity`
+  (`Private/ZeroPay_ModLifecycleTests.cpp`, temporary `state.json` for id 99920070, removed by the test) passed:
+  **different `zp-r1` tags → Different (mismatch), also with the same file id and on another platform**; same tag on
+  another platform → Same; tagged vs untagged (either side) → Different; untagged same file/same platform → Same;
+  untagged other file → Different; untagged other platform or unknown local file id → Unverified. Different leads to
+  the existing disconnect / main-menu handling on the client.
 
 ### 10.4 Blueprint changes in the review
 
