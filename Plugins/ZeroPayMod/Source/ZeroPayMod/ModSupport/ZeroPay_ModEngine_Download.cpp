@@ -4,6 +4,7 @@
 #include "Async/Async.h"
 #include "miniz_cpp.hpp"
 #include "HAL/FileManager.h"
+#include "Pak/ZeroPay_PakEngine.h"
 #if WITH_EDITOR
 #include "ZeroPayModPackaging.h" // ZeroPay: zip gate for validated UGC paks
 #endif
@@ -12,6 +13,18 @@
 /* Linux implementation*/
 void UZeroPay_ModEngine::UnzipFileAsync(const FString& ZipFilePath, int64 ModID, const FOnUnzipSuccess& OnSuccess, const FOnUnzipFailure& OnFailure)
 {
+    // ZeroPay (2026-12-27): never delete or overwrite the files of a mounted mod (a selected lobby and its dependencies
+    // stay pinned until the server restarts; released gameplay content must finish unmounting first)
+    {
+        FString InUseReason;
+        if (!UZeroPay_PakEngine::Get()->CanReplaceModFiles(ModID, InUseReason))
+        {
+            UE_LOG(LogTemp, Error, TEXT("%s"), *InUseReason);
+            OnFailure.ExecuteIfBound(InUseReason);
+            return;
+        }
+    }
+
     if (!FPaths::FileExists(ZipFilePath))
     {
         FString Error = FString::Printf(TEXT("ZIP file does not exist: %s"), *ZipFilePath);
@@ -101,6 +114,18 @@ void UZeroPay_ModEngine::MakePlatformPakZip(FModioPlatform Platform, FOnZipCompl
 /* Windows/Android */
 void UZeroPay_ModEngine::UnzipFileAsync(const FString& ZipFilePath, int64 ModID, const FOnUnzipSuccess& OnSuccess, const FOnUnzipFailure& OnFailure)
 {
+    // ZeroPay (2026-12-27): never delete or overwrite the files of a mounted mod (a selected lobby and its dependencies
+    // stay pinned until the server restarts; released gameplay content must finish unmounting first)
+    {
+        FString InUseReason;
+        if (!UZeroPay_PakEngine::Get()->CanReplaceModFiles(ModID, InUseReason))
+        {
+            UE_LOG(LogTemp, Error, TEXT("%s"), *InUseReason);
+            OnFailure.ExecuteIfBound(InUseReason);
+            return;
+        }
+    }
+
     // 1) Get saved dir (usually relative on Android)
     FString SavedDir = FPaths::ProjectSavedDir();
 

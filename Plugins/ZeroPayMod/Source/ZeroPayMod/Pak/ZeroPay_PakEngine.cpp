@@ -306,6 +306,17 @@ bool UZeroPay_PakEngine::UnmountPak(const FString& PakFilePath)
         return true;
     }
 
+    // Still owned by a session role (selected lobby, gameplay of another game instance): it stays mounted
+    const int64 OwnedModID = ModIDFromPakKey(Key);
+    if (const FModContentRecord* Record = ContentRecords.Find(OwnedModID))
+    {
+        if (Record->Owners.Num() > 0)
+        {
+            UE_LOG(LogZeroPay, Verbose, TEXT("[Pak] Release of UGC%lld skipped: still owned by %d owner(s)"), OwnedModID, Record->Owners.Num());
+            return true;
+        }
+    }
+
     // Already waiting: repeat requests (shared dependencies, server + listen host) are merged
     if (PendingReleases.Contains(Key))
     {
@@ -349,10 +360,12 @@ bool UZeroPay_PakEngine::TryReleaseNow(const FString& Key, FPendingPakRelease& E
                 GEngine->ForceGarbageCollection(true);
             }
         }
-        if (!Entry.bWarned && Entry.Attempts >= 30)
+        // No time limit (2026-12-27): an in-use pak is never force-unmounted and never silently kept. The release keeps
+        // waiting, and new matches are refused while it does (ZeroPay_ModLifecycleLibrary::BeginContentTransition).
+        if (Entry.Attempts >= 30 && (!Entry.bWarned || Entry.Attempts % 60 == 0))
         {
             Entry.bWarned = true;
-            UE_LOG(LogZeroPay, Warning, TEXT("[Pak] %s: %d package(s) still loaded after %d s; release still waiting"), *Entry.MountRoot, InUse, Entry.Attempts);
+            UE_LOG(LogZeroPay, Warning, TEXT("[Pak] %s: %d package(s) still loaded after %d s; release still waiting (new matches are refused until it completes)"), *Entry.MountRoot, InUse, Entry.Attempts);
         }
         return false;
     }
@@ -360,6 +373,7 @@ bool UZeroPay_PakEngine::TryReleaseNow(const FString& Key, FPendingPakRelease& E
     const bool bUnmounted = GetPakPlatformFile()->Unmount(*Key);
     FPackageName::UnRegisterMountPoint(Entry.MountRoot, Entry.ContentPath);
     MountedPaks.Remove(Key);
+    ContentRecords.Remove(ModIDFromPakKey(Key));
     UE_LOG(LogZeroPay, Log, TEXT("[Pak] %s released (unmount %s) after %.1f s; %d pak(s) still mounted"),
         *Entry.MountRoot, bUnmounted ? TEXT("ok") : TEXT("FAILED"), FPlatformTime::Seconds() - Entry.QueuedTime, MountedPaks.Num());
     return true;
@@ -375,12 +389,6 @@ bool UZeroPay_PakEngine::TickPendingReleases(float DeltaTime)
         {
             It.RemoveCurrent();
         }
-        else if (Entry.Attempts >= 120)
-        {
-            // Give up: keep it mounted (MountPak will not mount it twice). A later release request retries.
-            UE_LOG(LogZeroPay, Warning, TEXT("[Pak] %s: content still in use after %d s; release abandoned, pak stays mounted"), *Entry.MountRoot, Entry.Attempts);
-            It.RemoveCurrent();
-        }
     }
 
     if (PendingReleases.Num() == 0)
@@ -389,6 +397,195 @@ bool UZeroPay_PakEngine::TickPendingReleases(float DeltaTime)
         return false; // remove the ticker
     }
     return true;
+}
+
+/* >>> Mount ownership (ZeroPay, 2026-12-27) <<< */
+
+FString UZeroPay_PakEngine::PakKeyForMod(int64 ModID)
+{
+    return NormalisePakPath(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+}
+
+int64 UZeroPay_PakEngine::ModIDFromPakKey(const FString& Key)
+{
+    const FString ModFolder = FPaths::GetCleanFilename(FPaths::GetPath(Key));
+    return ModFolder.IsNumeric() ? FCString::Strtoi64(*ModFolder, nullptr, 10) : 0;
+}
+
+FString UZeroPay_PakEngine::MakeOwnerKey(const FString& OwnerId, EZeroPayModContentRole Role)
+{
+    return OwnerId + (Role == EZeroPayModContentRole::SelectedLobby ? TEXT("|Lobby") : TEXT("|Gameplay"));
+}
+
+bool UZeroPay_PakEngine::IsLobbyOwnerKey(const FString& OwnerKey)
+{
+    return OwnerKey.EndsWith(TEXT("|Lobby"));
+}
+
+bool UZeroPay_PakEngine::MountModContent(int64 ModID, FString& OutError)
+{
+    const FString PakPath = UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform());
+    if (!MountPak(PakPath, TEXT(""), 0))
+    {
+        OutError = FString::Printf(TEXT("UGC%lld: pak missing or could not be mounted"), ModID);
+        return false;
+    }
+    const FString Root = FString::Printf(TEXT("/Game/ZeroPayMods/UGC%lld/"), ModID);
+    const FString Content = FString::Printf(TEXT("../../../ZeroPayMods/UGC%lld/"), ModID);
+    RegisterMountPoint(Root, Content);
+    UZeroPay_PakEngineLibrary::RegisterAssetRegistryFile(Content + TEXT("AssetRegistry.bin"));
+    return true;
+}
+
+bool UZeroPay_PakEngine::ClaimModContent(int64 ModID, const FString& OwnerKey, FString& OutError)
+{
+    const FString Key = PakKeyForMod(ModID);
+    if (!MountedPaks.Contains(Key))
+    {
+        OutError = FString::Printf(TEXT("UGC%lld is not mounted"), ModID);
+        return false;
+    }
+
+    if (PendingReleases.Remove(Key) > 0)
+    {
+        UE_LOG(LogZeroPay, Log, TEXT("[Pak] UGC%lld needed again: pending release cancelled"), ModID);
+    }
+
+    FModContentRecord& Record = ContentRecords.FindOrAdd(ModID);
+    if (Record.ModID == 0)
+    {
+        // First owner: pin the version of the copy that is mounted (its files cannot change while it stays mounted)
+        Record.ModID = ModID;
+        int64 Flags = 0;
+        UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, Record.PinnedFileID, Record.PinnedDate, Record.PinnedVersion, Flags);
+    }
+
+    bool bAlreadyOwned = false;
+    Record.Owners.Add(OwnerKey, &bAlreadyOwned);
+    if (!bAlreadyOwned)
+    {
+        UE_LOG(LogZeroPay, Log, TEXT("[Pak] UGC%lld owned by %s (%d owner(s), version '%s')"), ModID, *OwnerKey, Record.Owners.Num(), *Record.PinnedVersion);
+    }
+    return true;
+}
+
+void UZeroPay_PakEngine::ReleaseOwner(const FString& OwnerKey, const TSet<int64>* Keep)
+{
+    TArray<int64> Unowned;
+    for (auto& Pair : ContentRecords)
+    {
+        if (Keep && Keep->Contains(Pair.Key))
+        {
+            continue;
+        }
+        if (Pair.Value.Owners.Remove(OwnerKey) > 0)
+        {
+            UE_LOG(LogZeroPay, Log, TEXT("[Pak] UGC%lld released by %s (%d owner(s) left)"), Pair.Key, *OwnerKey, Pair.Value.Owners.Num());
+            if (Pair.Value.Owners.Num() == 0)
+            {
+                Unowned.Add(Pair.Key);
+            }
+        }
+    }
+    for (const int64 ModID : Unowned)
+    {
+        UnmountPak(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+    }
+}
+
+TArray<int64> UZeroPay_PakEngine::GetOwnedMods(const FString& OwnerKey) const
+{
+    TArray<int64> Result;
+    for (const auto& Pair : ContentRecords)
+    {
+        if (Pair.Value.Owners.Contains(OwnerKey))
+        {
+            Result.Add(Pair.Key);
+        }
+    }
+    return Result;
+}
+
+bool UZeroPay_PakEngine::IsModOwned(int64 ModID) const
+{
+    const FModContentRecord* Record = ContentRecords.Find(ModID);
+    return Record && Record->Owners.Num() > 0;
+}
+
+bool UZeroPay_PakEngine::CanReplaceModFiles(int64 ModID, FString& OutReason)
+{
+    const FString Key = PakKeyForMod(ModID);
+    if (!MountedPaks.Contains(Key))
+    {
+        return true;
+    }
+
+    if (const FModContentRecord* Record = ContentRecords.Find(ModID))
+    {
+        if (Record->Owners.Num() > 0)
+        {
+            bool bLobby = false;
+            for (const FString& Owner : Record->Owners)
+            {
+                bLobby |= IsLobbyOwnerKey(Owner);
+            }
+            OutReason = bLobby
+                ? FString::Printf(TEXT("UGC%lld is part of the selected lobby (version '%s') and stays at that version while the lobby is selected. A newer version can only be used after the server restarts (or a new hosted session is started)."), ModID, *Record->PinnedVersion)
+                : FString::Printf(TEXT("UGC%lld is mounted for the current match; its files cannot be replaced while it is in use."), ModID);
+            return false;
+        }
+    }
+
+    // Unowned: released content still unmounting, or a mount nothing claimed. One immediate attempt.
+    if (!PendingReleases.Contains(Key))
+    {
+        UnmountPak(Key);
+    }
+    if (FPendingPakRelease* Entry = PendingReleases.Find(Key))
+    {
+        if (TryReleaseNow(Key, *Entry))
+        {
+            PendingReleases.Remove(Key);
+            return true;
+        }
+        OutReason = FString::Printf(TEXT("UGC%lld is still being released (%d package(s) loaded); its files can be replaced once it has unmounted."), ModID, CountLoadedPackagesUnder(Entry->MountRoot));
+        return false;
+    }
+    return !MountedPaks.Contains(Key);
+}
+
+bool UZeroPay_PakEngine::FlushPendingReleases(FString& OutStillWaiting)
+{
+    OutStillWaiting.Reset();
+    for (auto It = PendingReleases.CreateIterator(); It; ++It)
+    {
+        if (TryReleaseNow(It.Key(), It.Value()))
+        {
+            It.RemoveCurrent();
+            continue;
+        }
+        if (!OutStillWaiting.IsEmpty())
+        {
+            OutStillWaiting += TEXT(", ");
+        }
+        OutStillWaiting += FString::Printf(TEXT("UGC%lld (%d package(s) still loaded)"), ModIDFromPakKey(It.Key()), CountLoadedPackagesUnder(It.Value().MountRoot));
+    }
+    return PendingReleases.Num() == 0;
+}
+
+FString UZeroPay_PakEngine::DescribeContent() const
+{
+    FString Out = FString::Printf(TEXT("%d pak(s) mounted, %d release(s) pending"), MountedPaks.Num(), PendingReleases.Num());
+    for (const FString& Key : MountedPaks)
+    {
+        const int64 ModID = ModIDFromPakKey(Key);
+        const FModContentRecord* Record = ContentRecords.Find(ModID);
+        TArray<FString> Owners = Record ? Record->Owners.Array() : TArray<FString>();
+        Owners.Sort();
+        Out += FString::Printf(TEXT("\n  UGC%lld%s owners=[%s] version='%s'"), ModID, PendingReleases.Contains(Key) ? TEXT(" (release pending)") : TEXT(""),
+            *FString::Join(Owners, TEXT(", ")), Record ? *Record->PinnedVersion : TEXT(""));
+    }
+    return Out;
 }
 
 void UZeroPay_PakEngine::RegisterMountPoint(const FString& RootPath, const FString& ContentPath)

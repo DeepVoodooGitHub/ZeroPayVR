@@ -67,6 +67,21 @@ FString UZeroPay_MultipartUploadTask::GetApiBaseUrl() const
     return FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld"), *FGameID, *FGameID, ModID);
 }
 
+// ZeroPay (2026-12-27): one release tag per upload run. The editor uploads Windows, Android and Linux files of a mod
+// one after another; they all get the same "zp-r1:<UTC time>" version, so servers and clients on different platforms
+// can tell whether they run the same release (ZeroPay_ModLifecycle.h). A platform uploaded again, or an upload more
+// than 4 hours after the run started, starts a new release.
+namespace ZeroPayReleaseTags
+{
+    struct FReleaseTag
+    {
+        FString Tag;
+        TSet<uint8> Platforms;
+        double CreatedSeconds = 0.0;
+    };
+    static TMap<int64, FReleaseTag> ByMod;
+}
+
 FString UZeroPay_MultipartUploadTask::BuildVersionTag() const
 {
     if (!VersionString.IsEmpty())
@@ -74,9 +89,16 @@ FString UZeroPay_MultipartUploadTask::BuildVersionTag() const
         return VersionString;
     }
 
-    // yyyy.MM.dd-HHmm
-    const FDateTime Now = FDateTime::Now();
-    return Now.ToString(TEXT("%Y.%m.%d-%H%M"));
+    ZeroPayReleaseTags::FReleaseTag& Release = ZeroPayReleaseTags::ByMod.FindOrAdd(ModID);
+    const double NowSeconds = FPlatformTime::Seconds();
+    if (Release.Tag.IsEmpty() || Release.Platforms.Contains((uint8)Platform) || NowSeconds - Release.CreatedSeconds > 4.0 * 3600.0)
+    {
+        Release.Tag = FString::Printf(TEXT("zp-r1:%s"), *FDateTime::UtcNow().ToString(TEXT("%Y.%m.%d-%H%M%S")));
+        Release.Platforms.Reset();
+        Release.CreatedSeconds = NowSeconds;
+    }
+    Release.Platforms.Add((uint8)Platform);
+    return Release.Tag;
 }
 
 void UZeroPay_MultipartUploadTask::StartUpload()

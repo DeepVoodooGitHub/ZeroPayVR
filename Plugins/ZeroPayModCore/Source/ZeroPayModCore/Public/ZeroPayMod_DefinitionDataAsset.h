@@ -25,8 +25,11 @@ enum class EUGCTagCategory : uint8
 	CharacterBodyLayout UMETA(DisplayName = "BodyLayout", ToolTip = "A specific player controller and pawn to be spawned (requires game-mode support)."),
 	Vehicles            UMETA(DisplayName = "Vehicles", ToolTip = "Driveable vehicles, including air, land and water based."),
 	AI                  UMETA(DisplayName = "AI", ToolTip = "AI controllers/behaviors, perception, etc."),
-	NPCs                UMETA(DisplayName = "NPCs", ToolTip = "Non-player characters (with/without AI), requires game-mode support.")
+	NPCs                UMETA(DisplayName = "NPCs", ToolTip = "Non-player characters (with/without AI), requires game-mode support."),
+	Lobby               UMETA(DisplayName = "Lobby", ToolTip = "A custom server lobby (level, game-mode, UI, interactions). Selected by server configuration or the hosted-session lobby choice, never offered as a gameplay map or game-mode.")
 };
+// ZeroPay (2026-12-27): Lobby appended (value 13); existing values and their saved meanings are unchanged. Cooked,
+// packaged, mounted and validated like a Full-Mod, but selected as the server lobby, never as a gameplay map or game-mode.
 
 UENUM(BlueprintType)
 enum class EUGCSupportedGamemodes : uint8

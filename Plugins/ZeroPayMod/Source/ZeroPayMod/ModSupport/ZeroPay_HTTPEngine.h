@@ -53,6 +53,13 @@ public:
 
 	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
 	TArray<FString> metadata_values;
+
+	// ZeroPay (2026-12-27): mod.io tag names and the category flags (1 << EUGCTagCategory) derived from them
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
+	TArray<FString> tag_names;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
+	int64 category_flags = 0;
 };
 
 
@@ -82,6 +89,14 @@ public:
 
 	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
 	FString binaryurl;
+
+	// ZeroPay (2026-12-27): the modfile "version" field (a shared release tag for uploads made by the ZeroPay
+	// upload pipeline from 2026-12-27, see ZeroPay_ModLifecycle.h) and its upload time
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
+	FString version;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay Modio Support")
+	int64 date_added = 0;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnModioFileResultReceived, UZeroPayMod_GetFilesResult*, Result);
@@ -116,6 +131,12 @@ public:
 
 private:
 	void HandleRequestCompleted(bool bSuccess, const FString& Message, const FString& Filename, int64 FileID, int64 DateUpdated, int64 UncompressedSize, const FString& BinaryURL);
+
+	// ZeroPay (2026-12-27): request identity and the extra file fields, recorded for state.json version tracking
+	int64 RequestedModID = 0;
+	FModioPlatform RequestedPlatform = FModioPlatform::ModIOPlatform_Windows;
+	FString ParsedVersion;
+	int64 ParsedDateAdded = 0;
 };
 
 

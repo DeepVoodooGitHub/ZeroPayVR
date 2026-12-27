@@ -8,6 +8,15 @@
 #include "ModSupport/ZeroPay_ModGlobal.h"
 #include "ZeroPay_PakEngine.generated.h"
 
+/* ZeroPay (2026-12-27): why a mod's pak is mounted. Every mount used by a session is owned by a game instance in one
+   of these roles; a pak is unmounted only when it has no owner left (shared dependencies stay mounted). */
+UENUM(BlueprintType)
+enum class EZeroPayModContentRole : uint8
+{
+    SelectedLobby UMETA(DisplayName = "Selected lobby mod and lobby dependencies"),
+    Gameplay      UMETA(DisplayName = "Gameplay mods and gameplay dependencies")
+};
+
 /**
  * 
  */
@@ -28,7 +37,8 @@ public:
     static bool UnmountPak(const FString& PakFilePath);
 
     /* Releases a mod's pak for this platform (see UnmountPak): used when a match is over. Safe to call repeatedly,
-       for shared dependencies and for mods that were never mounted. */
+       for shared dependencies and for mods that were never mounted. A mod still owned by a session role (selected
+       lobby, gameplay) stays mounted: use ZeroPay_ModLifecycleLibrary to release a role. */
     UFUNCTION(BlueprintCallable, Category = "ZeroPay Pak Management")
     static void QueueModContentRelease(int64 ModID);
 
@@ -148,6 +158,24 @@ private:
 	TMap<FString, FPendingPakRelease> PendingReleases;
 	FTSTicker::FDelegateHandle ReleaseTickerHandle;
 
+public:
+	// Mount ownership (ZeroPay, 2026-12-27). Process-wide, like the mounts themselves: in PIE and on a listen host
+	// several game instances share one process, so each owner key names a game instance and a role.
+	struct FModContentRecord
+	{
+		int64 ModID = 0;
+		TSet<FString> Owners;		// "<game instance id>|<role>"
+		FString PinnedVersion;		// release version / file of the copy mounted when it was first owned
+		int64 PinnedFileID = 0;
+		int64 PinnedDate = 0;
+	};
+
+private:
+	TMap<int64, FModContentRecord> ContentRecords;
+
+	static FString PakKeyForMod(int64 ModID);
+	static int64 ModIDFromPakKey(const FString& Key);
+
 	static FString NormalisePakPath(const FString& PakFilePath);
 	static bool GetModRootsForPak(const FString& PakFilePath, FString& OutMountRoot, FString& OutContentPath);
 	static int32 CountLoadedPackagesUnder(const FString& MountRoot);
@@ -174,6 +202,30 @@ public:
 	int32 GetMountedPakCount() const { return MountedPaks.Num(); }
 	int32 GetPendingReleaseCount() const { return PendingReleases.Num(); }
 	bool IsValidMountPak(const FString& PakFilePath);
+
+	/* >>> Mount ownership (ZeroPay, 2026-12-27) <<< */
+	static FString MakeOwnerKey(const FString& OwnerId, EZeroPayModContentRole Role);
+	static bool IsLobbyOwnerKey(const FString& OwnerKey);
+
+	// Mounts a mod's pak for this platform with its mount point and asset registry, as BPO_ModioEngine.MountPakFiles does
+	bool MountModContent(int64 ModID, FString& OutError);
+	bool IsModMounted(int64 ModID) const { return MountedPaks.Contains(PakKeyForMod(ModID)); }
+	bool IsModPendingRelease(int64 ModID) const { return PendingReleases.Contains(PakKeyForMod(ModID)); }
+
+	// Adds an owner to a mounted mod (cancelling a pending release). The first owner pins the mounted version.
+	bool ClaimModContent(int64 ModID, const FString& OwnerKey, FString& OutError);
+	// Removes an owner from every mod it owns (except Keep); mods left without owners are queued for release
+	void ReleaseOwner(const FString& OwnerKey, const TSet<int64>* Keep = nullptr);
+	TArray<int64> GetOwnedMods(const FString& OwnerKey) const;
+	const FModContentRecord* FindContentRecord(int64 ModID) const { return ContentRecords.Find(ModID); }
+	bool IsModOwned(int64 ModID) const;
+
+	// False (with the reason) while the mod is mounted: its files must not be replaced. An unowned mod waiting for
+	// release is given one immediate release attempt first.
+	bool CanReplaceModFiles(int64 ModID, FString& OutReason);
+	// Gives every pending release one immediate attempt. False (with what is still waiting) if any remain.
+	bool FlushPendingReleases(FString& OutStillWaiting);
+	FString DescribeContent() const;
 
 	void RegisterMountPoint(const FString& RootPath, const FString& ContentPath); 
 	void UnRegisterMountPoint(const FString& RootPath, const FString& ContentPath);

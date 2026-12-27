@@ -169,6 +169,20 @@ public:
     UFUNCTION(BlueprintCallable, Category = "ZeroPay Mod Engine")
     static bool UpdateModStateFileViaModInfo(int64 ModID, UZeroPayMod_GetModInfoResult* ModInfo);
 
+    /* >>> Version tracking (ZeroPay, 2026-12-27) <<< */
+
+    // Remembers what mod.io last reported for a mod's file on a platform (called by GetModioFilesAsync), so the
+    // state.json written for that download records the file id and release version. Game thread only.
+    static void RecordRemoteFileInfo(int64 ModID, FModioPlatform Platform, int64 FileID, int64 DateUpdated, const FString& Version);
+
+    // Reads the fields that identify the installed copy of a mod: file id, file date, release version ("" when the
+    // copy predates version tracking) and the category flags from its mod.io tags (0 when unknown).
+    UFUNCTION(BlueprintCallable, Category = "ZeroPay Mod Engine")
+    static bool ReadModStateVersionInfo(int64 ModID, int64& OutFileID, int64& OutDateUpdated, FString& OutVersion, int64& OutCategoryFlags);
+
+    // Category shown for an installed mod: Lobby when its tags say so, otherwise the stored category
+    static EUGCTagCategory ResolveInstalledCategory(int64 StoredCategory, int64 CategoryFlags);
+
     /* >>> <Misc> Operations <<< */
 
     // Return the platform we are running on

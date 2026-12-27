@@ -60,7 +60,7 @@ public:
 	{
 		TArray<FString> CategoryNames;
 
-		for (int32 i = 0; i <= static_cast<int32>(EUGCTagCategory::NPCs); ++i)
+		for (int32 i = 0; i <= static_cast<int32>(EUGCTagCategory::Lobby); ++i) // ZeroPay: last category (was NPCs)
 		{
 			const int32 Bit = 1 << i;
 			if ((ModCategoryFlags & Bit) != 0)
@@ -134,6 +134,29 @@ public:
 
 		// True if mask equals exactly that bit
 		return Mask == Bit;
+	}
+
+	/** ZeroPay: category flags (1 << EUGCTagCategory) from mod.io tag names, which are the category display names
+	    written by BuildModCategoryArrayFromFlags (e.g. "Full-Mod", "Lobby"). Unknown tags are ignored. */
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|UGC|Tags")
+	static int32 BuildModCategoryFlagsFromTagNames(const TArray<FString>& TagNames)
+	{
+		int32 Flags = 0;
+		if (const UEnum* EnumPtr = StaticEnum<EUGCTagCategory>())
+		{
+			for (int32 i = 0; i <= static_cast<int32>(EUGCTagCategory::Lobby); ++i)
+			{
+				const FString DisplayName = EnumPtr->GetDisplayNameTextByValue(i).ToString();
+				for (const FString& Tag : TagNames)
+				{
+					if (Tag.Equals(DisplayName, ESearchCase::IgnoreCase))
+					{
+						Flags |= (1 << i);
+					}
+				}
+			}
+		}
+		return Flags;
 	}
 
 	UFUNCTION(BlueprintPure, Category = "ZeroPay|UGC|Tags")

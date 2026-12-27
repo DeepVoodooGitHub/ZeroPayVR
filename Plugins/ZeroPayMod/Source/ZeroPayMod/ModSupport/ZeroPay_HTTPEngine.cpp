@@ -1,6 +1,8 @@
 // (c) Ginger Ninja Games Ltd
 
 #include "ZeroPay_HTTPEngine.h"
+#include "ZeroPay_ModEngine.h"
+#include "Support/ZeroPay_UGCSupportUtils.h"
 #include "HttpModule.h"
 #include "Interfaces/IHttpRequest.h"
 #include "Interfaces/IHttpResponse.h"
@@ -83,6 +85,8 @@ UZeroPayModAsync_GetModioFile* UZeroPayModAsync_GetModioFile::GetModioFilesAsync
 
 void UZeroPayModAsync_GetModioFile::StartModioGetFilesRequest(int64 ModID, FModioPlatform Platform)
 {
+    RequestedModID = ModID;
+    RequestedPlatform = Platform;
     FHttpModule* Http = &FHttpModule::Get();
     TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = Http->CreateRequest();
 
@@ -160,6 +164,13 @@ void UZeroPayModAsync_GetModioFile::ParseModioFilesJSON(FString ResponseString)
                 // Extract "filename"
                 FString Filename = FirstDataObject->GetStringField(TEXT("filename"));
 
+                // ZeroPay: release tag ("version") and upload time, for version pinning (may be absent or null)
+                ParsedVersion.Reset();
+                FirstDataObject->TryGetStringField(TEXT("version"), ParsedVersion);
+                ParsedDateAdded = 0;
+                if (FirstDataObject->TryGetStringField(TEXT("date_added"), DataString))
+                    ParsedDateAdded = FCString::Strtoui64(*DataString, nullptr, 10);
+
                 // Uncompress size
                 int64 UncompressedSize = 0;
                 if (FirstDataObject->TryGetStringField(TEXT("filesize_uncompressed"), DataString))
@@ -211,6 +222,14 @@ void UZeroPayModAsync_GetModioFile::HandleRequestCompleted(bool bSuccess, const 
     Result->date_updated = DateUpdated;
     Result->UncompressedSize = UncompressedSize;
     Result->binaryurl = BinaryURL;
+    Result->version = bSuccess ? ParsedVersion : FString();
+    Result->date_added = bSuccess ? ParsedDateAdded : 0;
+
+    // ZeroPay: remember what mod.io reported, so the state.json written for this download records its file id/version
+    if (bSuccess && RequestedModID > 0)
+    {
+        UZeroPay_ModEngine::RecordRemoteFileInfo(RequestedModID, RequestedPlatform, FileID, DateUpdated, Result->version);
+    }
 
     if (bSuccess)
     {
@@ -396,6 +415,8 @@ void UZeroPayModAsync_GetModioModInfo::HandleRequestCompleted(bool bSuccess, con
     Result->binaryurl = BinaryURL;
     Result->logourl = ThumbURL;
     Result->metadata_values = MetaValues;
+    Result->tag_names = TagNames;
+    Result->category_flags = AZeroPay_UGCSupportUtils::BuildModCategoryFlagsFromTagNames(TagNames);
 
     if (!OnSuccess.IsBound() || !OnFailure.IsBound())
         return;

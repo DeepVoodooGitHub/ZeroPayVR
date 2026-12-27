@@ -4,6 +4,100 @@
 #include "Async/Async.h"
 #include "UObject/UObjectGlobals.h"
 #include "Debug/ZeroPay_InternalDebug.h"
+#include "Pak/ZeroPay_PakEngine.h"
+#include "ZeroPayMod.h"
+
+// ZeroPay (2026-12-27): what mod.io last reported for each mod's file, per platform (see RecordRemoteFileInfo)
+namespace ZeroPayModFileInfo
+{
+    struct FRemoteFileInfo
+    {
+        int64 FileID = 0;
+        int64 DateUpdated = 0;
+        FString Version;
+    };
+    static TMap<TPair<int64, uint8>, FRemoteFileInfo> RemoteFiles;
+
+    static const FRemoteFileInfo* FindByFileID(int64 ModID, int64 FileID)
+    {
+        for (const auto& Pair : RemoteFiles)
+        {
+            if (Pair.Key.Key == ModID && Pair.Value.FileID == FileID && FileID != 0)
+            {
+                return &Pair.Value;
+            }
+        }
+        return nullptr;
+    }
+
+    static const FRemoteFileInfo* FindByDate(int64 ModID, FModioPlatform Platform, int64 DateUpdated)
+    {
+        const FRemoteFileInfo* Info = RemoteFiles.Find(TPair<int64, uint8>(ModID, (uint8)Platform));
+        return (Info && Info->DateUpdated == DateUpdated) ? Info : nullptr;
+    }
+
+    static int64 ReadInt64Field(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+    {
+        FString Value;
+        if (Json.IsValid() && Json->TryGetStringField(Field, Value))
+        {
+            return FCString::Strtoi64(*Value, nullptr, 10);
+        }
+        return 0;
+    }
+
+    static TSharedPtr<FJsonObject> LoadState(int64 ModID)
+    {
+        const FString StateFilePath = FPaths::Combine(FPaths::ProjectSavedDir(), FString::Printf(TEXT("Mods/%lld"), ModID), TEXT("state.json"));
+        FString JsonString;
+        TSharedPtr<FJsonObject> JsonObject;
+        if (FFileHelper::LoadFileToString(JsonString, *StateFilePath))
+        {
+            const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonString);
+            if (!FJsonSerializer::Deserialize(Reader, JsonObject))
+            {
+                JsonObject.Reset();
+            }
+        }
+        return JsonObject;
+    }
+}
+
+void UZeroPay_ModEngine::RecordRemoteFileInfo(int64 ModID, FModioPlatform Platform, int64 FileID, int64 DateUpdated, const FString& Version)
+{
+    ZeroPayModFileInfo::FRemoteFileInfo& Info = ZeroPayModFileInfo::RemoteFiles.FindOrAdd(TPair<int64, uint8>(ModID, (uint8)Platform));
+    Info.FileID = FileID;
+    Info.DateUpdated = DateUpdated;
+    Info.Version = Version;
+}
+
+bool UZeroPay_ModEngine::ReadModStateVersionInfo(int64 ModID, int64& OutFileID, int64& OutDateUpdated, FString& OutVersion, int64& OutCategoryFlags)
+{
+    OutFileID = 0;
+    OutDateUpdated = 0;
+    OutVersion.Reset();
+    OutCategoryFlags = 0;
+
+    const TSharedPtr<FJsonObject> Json = ZeroPayModFileInfo::LoadState(ModID);
+    if (!Json.IsValid())
+    {
+        return false;
+    }
+    OutFileID = ZeroPayModFileInfo::ReadInt64Field(Json, TEXT("file_id"));
+    OutDateUpdated = ZeroPayModFileInfo::ReadInt64Field(Json, TEXT("date_updated"));
+    OutCategoryFlags = ZeroPayModFileInfo::ReadInt64Field(Json, TEXT("category_flags"));
+    Json->TryGetStringField(TEXT("file_version"), OutVersion);
+    return true;
+}
+
+EUGCTagCategory UZeroPay_ModEngine::ResolveInstalledCategory(int64 StoredCategory, int64 CategoryFlags)
+{
+    if ((CategoryFlags & (1LL << static_cast<int32>(EUGCTagCategory::Lobby))) != 0)
+    {
+        return EUGCTagCategory::Lobby;
+    }
+    return (EUGCTagCategory)StoredCategory;
+}
 
 TArray<UZeroPayMod_SubscribedMod*> UZeroPay_ModEngine::InitInstalledMods(UObject* Outer)
 {
@@ -57,7 +151,11 @@ TArray<UZeroPayMod_SubscribedMod*> UZeroPay_ModEngine::InitInstalledMods(UObject
             NewMod->author = OutAuthor;
             NewMod->date_updated = OutDateUpdated;
             NewMod->uncompressed_size = OutUncompressedSize ;
-            NewMod->UGCCategory = (EUGCTagCategory) OutCategory ;
+            // ZeroPay: lobby mods show as Lobby (from their mod.io tags), so they are not offered as maps or game-modes
+            int64 VFileID = 0, VDate = 0, VFlags = 0;
+            FString VVersion;
+            ReadModStateVersionInfo(ModID, VFileID, VDate, VVersion, VFlags);
+            NewMod->UGCCategory = ResolveInstalledCategory(OutCategory, VFlags);
             NewMod->metadata_values = OutMetadataValues ;
 
             // Optionally fill in popularity_today or total_downloads later
@@ -120,7 +218,7 @@ UZeroPayMod_SubscribedMod* UZeroPay_ModEngine::CreateSubscribedMod(UZeroPayMod_G
     NewMod->total_downloads = 0; 
     NewMod->ratings_weighted_aggregate = modinfoResult->ratings;
     NewMod->ModState = FZeroPayMod_SubscribedModState::Unknown;
-    NewMod->UGCCategory = EUGCTagCategory::FullMod; // fallback default
+    NewMod->UGCCategory = ResolveInstalledCategory(0, modinfoResult->category_flags); // FullMod fallback; Lobby if tagged
     NewMod->uncompressed_size = modinfoResult->download_size;
     NewMod->retry_count = 0;
     NewMod->progress = 0.0f;
@@ -194,6 +292,16 @@ void UZeroPay_ModEngine::WriteModStateFile(int64 ModID, FString DisplayName, int
     JsonObject->SetStringField(TEXT("uncompressed_size"), FString::Printf(TEXT("%lld"), UncompressedSize));
     JsonObject->SetStringField(TEXT("ratings_weighted_aggregate"), FString::Printf(TEXT("%lld"), Ratings));
     JsonObject->SetStringField(TEXT("category"), FString::Printf(TEXT("%lld"), Category));
+
+    // ZeroPay: the release version of the file just installed (empty when mod.io did not report one)
+    if (const ZeroPayModFileInfo::FRemoteFileInfo* Info = ZeroPayModFileInfo::FindByFileID(ModID, ModFileID))
+    {
+        JsonObject->SetStringField(TEXT("file_version"), Info->Version);
+    }
+    else
+    {
+        JsonObject->SetStringField(TEXT("file_version"), TEXT(""));
+    }
     
     // Write JSON to string
     FString OutputString;
@@ -297,6 +405,15 @@ bool UZeroPay_ModEngine::ReadModStateFile(int64 ModID, FString& OutDisplayName, 
 
 bool UZeroPay_ModEngine::UpdateModStateFile(int64 ModID, int64 NewDateUpdated, int64 NewUncompressedSize)
 {
+    // ZeroPay (2026-12-27): this precedes a download that replaces the mod's files. A mounted mod keeps its files and
+    // its recorded version (the unzip is refused too, see UnzipFileAsync).
+    FString InUseReason;
+    if (!UZeroPay_PakEngine::Get()->CanReplaceModFiles(ModID, InUseReason))
+    {
+        UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, InUseReason, FDebugConsoleLevel::Error);
+        return false;
+    }
+
     FString BasePath = FPaths::ProjectSavedDir();
     FString ModFolderName = FString::Printf(TEXT("Mods/%lld"), ModID);
     FString DestinationPath = FPaths::Combine(BasePath, ModFolderName);
@@ -328,6 +445,17 @@ bool UZeroPay_ModEngine::UpdateModStateFile(int64 ModID, int64 NewDateUpdated, i
     // Overwrite only the specified fields
     JsonObject->SetStringField(TEXT("date_updated"), FString::Printf(TEXT("%lld"), NewDateUpdated));
     JsonObject->SetStringField(TEXT("uncompressed_size"), FString::Printf(TEXT("%lld"), NewUncompressedSize));
+
+    // ZeroPay: file id and release version of the file about to be downloaded
+    if (const ZeroPayModFileInfo::FRemoteFileInfo* Info = ZeroPayModFileInfo::FindByDate(ModID, GetPlatform(), NewDateUpdated))
+    {
+        JsonObject->SetStringField(TEXT("file_id"), FString::Printf(TEXT("%lld"), Info->FileID));
+        JsonObject->SetStringField(TEXT("file_version"), Info->Version);
+    }
+    else
+    {
+        JsonObject->SetStringField(TEXT("file_version"), TEXT(""));
+    }
 
     // Write back to JSON file
     FString OutputString;
@@ -380,6 +508,8 @@ bool UZeroPay_ModEngine::WriteModStateFileViaModInfo(int64 ModID, UZeroPayMod_Ge
     JsonObject->SetStringField(TEXT("uncompressed_size"), FString::Printf(TEXT("%lld"), ModInfo->download_size));
     JsonObject->SetStringField(TEXT("ratings_weighted_aggregate"), FString::Printf(TEXT("%lld"), ModInfo->ratings));
     JsonObject->SetStringField(TEXT("category"), TEXT("0")); // Not available in ModInfo
+    JsonObject->SetStringField(TEXT("category_flags"), FString::Printf(TEXT("%lld"), ModInfo->category_flags)); // ZeroPay: from mod.io tags
+    JsonObject->SetStringField(TEXT("file_version"), TEXT("")); // ZeroPay: set when the file is downloaded
 
     // --- NEW: Write metadata_values as string array ---
     if (ModInfo->metadata_values.Num() > 0)
@@ -438,6 +568,14 @@ bool UZeroPay_ModEngine::UpdateModStateFileViaModInfo(int64 ModID, UZeroPayMod_G
         return false;
     }
 
+    // ZeroPay (2026-12-27): a failed lookup (mod.io unreachable, mod removed: no name) must not wipe the installed
+    // mod's name, options (metadata) and category flags (Lobby discovery); keep the state as it is
+    if (ModInfo->display_name.IsEmpty())
+    {
+        UE_LOG(LogZeroPay, Warning, TEXT("[Mods] No mod.io information for UGC%lld; its installed state is kept unchanged"), ModID);
+        return false;
+    }
+
     const FString BasePath = FPaths::ProjectSavedDir();
     const FString ModFolderName = FString::Printf(TEXT("Mods/%lld"), ModID);
     const FString DestinationPath = FPaths::Combine(BasePath, ModFolderName);
@@ -482,6 +620,9 @@ bool UZeroPay_ModEngine::UpdateModStateFileViaModInfo(int64 ModID, UZeroPayMod_G
 
     // ratings_weighted_aggregate (kept as string to match existing schema)
     JsonObject->SetStringField(TEXT("ratings_weighted_aggregate"), FString::Printf(TEXT("%lld"), ModInfo->ratings));
+
+    // ZeroPay (2026-12-27): category flags from the mod.io tags (Lobby discovery)
+    JsonObject->SetStringField(TEXT("category_flags"), FString::Printf(TEXT("%lld"), ModInfo->category_flags));
 
     // metadata_values (string array)
     {
