@@ -1,6 +1,7 @@
 # ZeroPayVR – Custom UGC lobbies and mod lifecycle
 
-Status 2026-12-27: implemented and tested in the editor (PIE and simulated fixtures). **Not committed, not packaged.**
+Status 2026-12-27: implemented and tested in the editor (PIE and simulated fixtures). Committed locally
+(fd25225, 6a8bd05, 4cd3d74, 7218c2e) and focused-review corrections (§10) committed separately after them; not pushed. **Not packaged.**
 No production lobby mod exists yet. Packaged tests are listed in section 9.
 
 Terms used in this document and in the code:
@@ -93,10 +94,15 @@ Terms used in this document and in the code:
   (mod.io tags as `EUGCTagCategory` bits). Older installs without a tag are accepted but cannot be compared.
 * **Pinning:** the version is pinned at the first claim. The files of a mounted mod are never replaced
   (`CanReplaceModFiles` guards `UnzipFileAsync`, `UpdateModStateFile` and the server's `AddModToDownload`).
-* **Selected lobby tree:** never updated while selected. A newer version on mod.io is reported
-  ("A newer version of UGC<id> is available on mod.io but is not used: … part of the selected lobby … stays at that
-  version … after the server restarts (or a new hosted session is started)") and the **match is refused** with the
-  dependency named. Nothing is substituted silently and conflicting versions are never mounted.
+* **Selected lobby tree:** never updated while selected. Since the focused review (§10) a newer version on mod.io
+  **does not block matches**: the server logs "UGC<id> stays at the selected lobby's version '…' for this match;
+  mod.io has a newer version … If the match content needs the newer version, restart the server" and the match uses
+  the pinned (mounted) version. A match is refused, with the mod named, only when content it needs cannot be
+  obtained, or a mod owned by the current match would need its files replaced. Nothing is substituted silently and
+  conflicting versions are never mounted.
+* **Version identity:** see §10.2. Two versions count as the same only when both carry `zp-r1` tags that match,
+  or (untagged legacy uploads) both have the same mod.io file id for the same platform. Anything else is
+  "unverified": used as it is, with one explicit warning per content set.
 * **Gameplay mods:** released on return; the next match's verification installs the newer version (developer
   workflow: play → return → upload → next match uses the new version, no restart).
 * **Clients:** a lobby-content mismatch, or a gameplay mismatch during a match, disconnects the client with
@@ -126,6 +132,10 @@ and uploaded exactly like a Full Mod, for every platform. Minimum contract:
 
 * Add the tag option **`Lobby`** to the game's existing category tag group (the group holding `Full-Mod`,
   `Game-Mode`, `Level`, …). The game reads tags by the enum display name, case-insensitive.
+  **Done 2026-12-27** (verified read-only: group `FullMod`, checkboxes, `Lobby` listed; `tags=Lobby` queries are
+  accepted, 0 mods tagged so far). Note: `FullModCustomGM` has the display name
+  "Full-Mod (supports GM override)", which is not a mod.io tag option, so a mod with that flag would send an
+  unknown tag on submission (pre-existing, unrelated to Lobby).
 * Lobby mods must be uploaded through the ZeroPay pipeline so the files carry the shared `zp-r1:` version.
 * The workshop toolbar now offers a "Lobby" type filter (added at run time to `cbox_TypeFilter`).
 
@@ -188,8 +198,105 @@ activation and travel, platform files, Quest.
 * Packaged startup with a lobby mod whose mod.io lookup fails: lobby still listed (state kept).
 * Deferred, not implemented: fetching an older pinned file by `file_id` for clients (mismatches are reported
   instead); lobby rotation scheduler; styled hosted-lobby control in the designer.
-* Pre-existing, recorded only: the server verify always requests `ModIOPlatform_LinuxServer` files (a Windows listen
-  host would get Linux paks); `files?_limit=1` relies on mod.io's default ordering for "latest"; `HasUGCTagCategoryFlag`
-  / `SetUGCTagCategoryFlag` use the enum value instead of the bit; `UpdateModStateFileViaModInfo` stores the current
-  time as `date_updated`; a client-side `state.json` gets category `0` and `file_id` `0`; the workshop list's
-  installed-mod filter compares enum names with the combo labels (`Full-Mod` vs `FullMod`).
+* Fixed in the focused review (§10): Linux paks requested by Windows listen hosts; "latest file" selection;
+  `HasUGCTagCategoryFlag` / `SetUGCTagCategoryFlag` bit handling; server downloads dropping `category_flags`.
+* Pre-existing, recorded only: `UpdateModStateFileViaModInfo` stores the current time as `date_updated`; the
+  installed-mod filter (`Full-Mod` vs `FullMod`) and the missing mod.io tag for "Full-Mod (supports GM override)"
+  are separate technical debt (`Docs/UE5.9_Migration_TechnicalDebt.md`, deferred items 11 and 12); the editor asserts on exit (`FoundElement == PlatformFileToRemove`, `PlatformFileManager.cpp`) after paks were
+  mounted in the session (seen since 2026-10-29, shutdown only, saved assets unaffected).
+
+## 10. Focused review (2026-12-27, separate commits on top of fd25225..7218c2e)
+
+### 10.1 Platform-specific pak selection
+
+* Cause: `BPO_ModioEngine` server graph hard-coded `ModIOPlatform_LinuxServer` in both `GetModioFilesAsync` calls
+  (`BeginDownloadAssetEvent`, `BeginVerifyModEvent`), so a Windows listen host downloaded Linux paks.
+* Fix: both calls now take `ZeroPay_ModEngine.GetPlatform()` (Linux dedicated → LinuxServer/linux, Windows host →
+  windows, Quest → android). Clients already used their own platform. Linux dedicated server behaviour is unchanged.
+
+### 10.2 Version handling
+
+* **mod.io probe (read-only, 4 real mods, game 10012):** platform filtering is enabled for the game. With the
+  `X-Modio-Platform` header, `GET /mods/{id}/files` returns only the live file for that platform (`result_total` 1,
+  equal to `platforms[].modfile_live`) whatever the sort; without it the list is oldest-first by id (the API's
+  default sort is `id` ascending), so `_limit=1` alone could pick the **oldest** file.
+* **Fix (`UZeroPayModAsync_GetModioFile`):** requests `_sort=-id&_limit=20` and takes the first file whose
+  `platforms[]` lists the requested platform with status 1 (approved); otherwise fails with "mod.io has no file
+  approved for <platform> for this mod". Correct with and without platform filtering.
+* **Identity (`CompareModVersions`):** both `zp-r1` → compare tags; only one tagged → different; same platform and
+  both file ids known → compare file ids; otherwise **unverified**. `SessionModContent` now also carries the
+  server's file id and platform. Unverified mods are used as they are, with one warning (log + screen) naming them:
+  "Mod versions could not be verified against the server (uploaded without release versions) … update these mods
+  or ask the author to publish them again." Verified differences keep the existing disconnect / main-menu handling.
+* **Legacy state:** older `state.json` files have `file_id` 0, and their `date_updated` is the local install time,
+  not mod.io's (checked: UGC5199871 state 1798404927 vs mod.io file 1798325346). The installed file can therefore not
+  be identified, and no file id is back-filled (a first attempt to back-fill on matching dates was removed: the
+  dates never match). Such installs are "unverified" until reinstalled; every new download records its file id.
+  All live files today are untagged legacy uploads, so cross-platform comparisons (Windows client vs Linux server)
+  stay unverified until mods are republished through the `zp-r1` pipeline.
+* **Lobby dependencies without tags:** treated like any other mod: pinned at first claim, never replaced while
+  selected, unverified against clients unless the file id matches on the same platform.
+* **Newer lobby version:** no longer blocks matches (see §4). A newly required gameplay dependency that cannot be
+  downloaded, or a conflict with a mod owned by the match, refuses the match with an explicit message.
+
+### 10.3 Categories and dependency testing
+
+* `ModCategoryFlags` (definition) and `state.json` `category_flags` both store `1 << EUGCTagCategory`
+  (Lobby = 13 → 8192). Lobby discovery and filtering use `HasTagCategory`, which was already correct.
+* Fixed: `HasUGCTagCategoryFlag` / `SetUGCTagCategoryFlag` used the enum value as the mask (no callers, so no
+  serialized data affected); the setter now takes the flags by reference. Server-side `WriteModStateFile` dropped
+  `category_flags`, so a lobby mod updated by a server lost Lobby discovery; it now keeps them.
+* Fixed (editor plugin): `EUW_ZP_ModioWindow` `ValidateMod` had unconnected `ModCategoryFlags` pins on its two
+  `HasTagCategory` nodes, so Game-Mode-only mods with settings were rejected.
+* Multi-level fixture tree (temporary `ZeroPayDefinition` assets UGC99920001–6, removed): lobby L→S; gameplay
+  G→A; A→B,S; B→C; S→C; C→S (cycle). Progressive resolution [A], [B,S], [C], []; from scratch [A,B,S,C]; lobby only
+  [S,C]; lobby then match [S,A,C,B] (shared S/C not re-downloaded); zero/negative ids ignored; cycle terminates.
+  All pass. Category tests (8192/Lobby, 16/Weapons, tag-name round trip) pass.
+* PIE (dedicated + 2 clients): lobby-pinned mod with newer version → match committed with the pinned version;
+  match-owned mod needing replacement → match refused, next attempt succeeds; `SessionModContent` with file id and
+  platform replicated; unverified warning shown once per client.
+
+### 10.3a Lobby category in the editor mod tools (after the mod.io tag was added)
+
+* mod.io (read-only): `Lobby` is in the `FullMod` checkbox group; `tags=Lobby` queries are accepted (0 mods yet).
+* Creation: `CreateMod` → `CreateAndSaveModDefinitionFile` writes flags 0; the author ticks categories in the
+  `ModCategoryFlags` bitmask (`BitmaskEnum = EUGCTagCategory`), where Lobby is bit 13 (8192).
+* Validation (`EUW_ZP_ModioWindow.ValidateMod`, run on the live window with a temporary definition copied from
+  UGC5199871, removed afterwards): Lobby only, no settings struct → **pass** (Full-Mod not required); Lobby only
+  with a `ModSettingsStruct` → refused ("only supported in Game-Modes, Full-mods…"; lobby options are not
+  configurable, so this is intended); Full-Mod + Lobby with settings → pass. The same function gates upload.
+* Tags for submission: `Upload EventGraph` feeds `SubmitModChanges.InTags` from
+  `BuildModCategoryArrayFromFlags(Definition.ModCategoryFlags)`: 8192 → `["Lobby"]`, 8193 → `["Full-Mod", "Lobby"]`.
+  Mod creation itself (`AddModWithLogo`) sends no tags; they are set by this edit call.
+* Filtering: the workshop type filter returns the combo label (`GetTypeFieldString`), sent as `tags=Lobby` to
+  mod.io (`QueryFilteredMods`); installed-mod tags map back to 8192 (`BuildModCategoryFlagsFromTagNames`).
+
+### 10.3b PIE regression after the ServerLogic rewiring (dedicated + 2 clients, Office lobby)
+
+* `ExecuteLobbyMigration` (TDM 5199871): `BeginContentTransition` → mod.io verify ("valid and up-to-date") → pak
+  mounted → `AttemptServerTravelEvent` → `AddUnresolvedDependencies` → **All Resolved** → "Attempting to find level"
+  → hard-reference validation passed. The editor then asserted while loading the mod's Blueprints from the cooked
+  pak (`StructScriptLoader.cpp`, `BytecodeIndex == BytecodeBufferSize`): mounting a real cooked pak over the same
+  mod's editor content is not supported in PIE (known limitation, §8). Travel and commit need the packaged test.
+* Missing dependency (temporary in-memory dependency `UGC99920099` on the TDM definition, reverted, not saved):
+  dependency found, verify → download → mod.io 404 "The requested mod id could not be found" → failure reported;
+  server stayed in the lobby; the next `BeginContentTransition` succeeded. The direct dependency was handled by the
+  existing main-mods step, so the transitive "Missing" branch of the new node was verified by wiring and by the
+  fixture tests of `GetUnresolvedDependencies`, not by a live run.
+* Empty travel list: All Resolved → "Could not find any valid workshop items that contained a level", reset to lobby.
+
+### 10.4 Blueprint changes in the review
+
+| Asset | Graph | Change |
+|---|---|---|
+| `BPO_ModioEngine` | Server EventGraph | `GetPlatform` into both `GetModioFilesAsync` calls |
+| `BPO_ModioEngine` | `AddModToDownload` | re-laid out, comment box "Never replace the files of a mounted mod" |
+| `BP_ZP_ServerLogic` | EventGraph, `AttemptServerTravelEvent` | five-node dependency chain replaced by one `AddUnresolvedDependencies` node (Missing / All Resolved); Missing routed by reroute knots through the gap above the section |
+| `BP_ZP_ServerLogic` | EventGraph, `ExecuteLobbyMigration`; commit section; `UpdateUI` | inserts placed inline, failure paths below, no backward wires (layout only) |
+| `BP_ZP_GameInstance_r1` | Server EventGraph `ResetServer`, `ReleaseTravelMods`, Travel EventGraph | layout only |
+| `WBP_ServerLobbyMain` | `RestoreHostPanels`, `SyncSettingsWithClients`, Session Overview | layout + comment boxes (layout only) |
+| `WBP_MM_StartGame` | EventGraph Construct | layout + note |
+| `EUW_ZP_ModioWindow` | `ValidateMod` | category pins connected (behaviour fix) |
+
+Backups of the pre-review assets: `I:\GameDev\Backups\ZeroPayVR_CustomLobby_Review_2026-12-27\`. Blueprint
+readability standards: `Docs/ZeroPay_BlueprintReadability.md`.

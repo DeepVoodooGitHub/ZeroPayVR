@@ -304,11 +304,21 @@ validation have not recurred since their repairs.
 10. **Custom lobbies / mod lifecycle: deferred parts and pre-existing findings (recorded 2026-12-27).** Details in
     `Docs/ZeroPay_CustomLobbies_ModLifecycle.md` section 9. Deferred: clients cannot fetch an older pinned file by
     `file_id` (a version mismatch is reported instead); no lobby rotation scheduler; the hosted-session lobby choice is
-    an unstyled run-time combo box. Pre-existing, not changed: the server verify always asks mod.io for
-    `ModIOPlatform_LinuxServer` files (wrong for a Windows listen host); `files?_limit=1` trusts mod.io's default order
-    for "latest"; `HasUGCTagCategoryFlag`/`SetUGCTagCategoryFlag` use the enum value as the flag; client state files
-    get category `0` and `file_id` `0`; `date_updated` is overwritten with the current time; the installed-mod type
-    filter compares enum names with combo labels (`Full-Mod` vs `FullMod`).
+    an unstyled run-time combo box. Fixed in the 2026-12-27 focused review (section 10 of that doc): Linux paks for
+    Windows listen hosts, "latest file" selection, the category flag helpers, lost `category_flags`. Still open:
+    `date_updated` in `state.json` is the local install time (so older installs without a `file_id` stay
+    "unverified" until reinstalled); after a failed server transition the already-mounted pak stays mounted without
+    an owner until the next transition reuses or releases it.
+11. **Installed-mod type filter compares enum names with combo labels (recorded 2026-12-27; pre-existing; not
+    repaired).** The workshop's installed-mod filter compares `EUGCTagCategory` names (`FullMod`, `GameMode`,
+    `CharacterBodyLayout`) with the type combo labels / mod.io tag names (`Full-Mod`, `Game-Mode`, `BodyLayout`), so
+    those types never match locally. Categories whose name and label are equal (`Lobby`, `Level`, `Weapons`, …)
+    work. The mod.io query side (`tags=<label>`) is correct.
+12. **No mod.io tag for "Full-Mod (supports GM override)" (recorded 2026-12-27; pre-existing; not repaired).**
+    `EUGCTagCategory::FullModCustomGM` has the display name "Full-Mod (supports GM override)", which is not an option
+    in mod.io's `FullMod` tag group. Submitting a mod with that flag sends an unknown tag (`tags[]`), which mod.io may
+    reject, and installed mods can never get that flag from mod.io tags. Fix options: add the tag option on mod.io, or
+    map the category to an existing tag. Not in the scope of the lobby work.
 
 ### TDM gameplay issues (UGC 5199871) – priority list (recorded 2026-12-21; TDM-1/2/5 in progress 2026-12-26)
 
