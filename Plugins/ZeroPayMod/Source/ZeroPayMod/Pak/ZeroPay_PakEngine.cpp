@@ -512,6 +512,19 @@ bool UZeroPay_PakEngine::IsModOwned(int64 ModID) const
     return Record && Record->Owners.Num() > 0;
 }
 
+TArray<int64> UZeroPay_PakEngine::GetMountedModIDs() const
+{
+    TArray<int64> Result;
+    for (const FString& Key : MountedPaks)
+    {
+        if (const int64 ModID = ModIDFromPakKey(Key))
+        {
+            Result.Add(ModID);
+        }
+    }
+    return Result;
+}
+
 bool UZeroPay_PakEngine::IsModPinnedByLobby(int64 ModID) const
 {
     if (const FModContentRecord* Record = ContentRecords.Find(ModID))

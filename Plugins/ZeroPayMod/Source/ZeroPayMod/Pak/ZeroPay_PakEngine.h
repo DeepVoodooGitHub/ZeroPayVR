@@ -219,6 +219,7 @@ public:
 	TArray<int64> GetOwnedMods(const FString& OwnerKey) const;
 	const FModContentRecord* FindContentRecord(int64 ModID) const { return ContentRecords.Find(ModID); }
 	bool IsModOwned(int64 ModID) const;
+	TArray<int64> GetMountedModIDs() const;
 	// True while a selected lobby owns the mod (its mounted version is pinned for the lobby's lifetime)
 	bool IsModPinnedByLobby(int64 ModID) const;
 

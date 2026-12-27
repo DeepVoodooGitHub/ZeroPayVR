@@ -76,6 +76,10 @@ public:
 	// SERVER: the content transition in progress (ExecuteLobbyMigration .. AttemptServerTravelEvent)
 	bool bContentTransitionIsLobby = false;
 	bool bContentTransitionAborted = false;
+	// Mods mounted when the transition began (2026-12-27): on failure, any mount outside this set that nobody owns
+	// was made only for the failed transition and is released (ZeroPayLifecycle::ReleaseTransitionLeftovers).
+	TSet<int64> ContentTransitionMountBaseline;
+	bool bContentTransitionBaselineValid = false;
 
 	bool bLobbyActivationAttempted = false;
 	bool bLobbyActivationCallPending = false;

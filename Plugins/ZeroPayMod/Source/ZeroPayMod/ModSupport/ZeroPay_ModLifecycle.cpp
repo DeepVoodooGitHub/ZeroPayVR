@@ -158,6 +158,39 @@ namespace ZeroPayLifecycle
 			GI->SelectedLobbyModID, *Reason), true);
 	}
 
+	// 2026-12-27: start of a server content transition: remember what is mounted now
+	static void TakeTransitionBaseline(UZeroPay_GameInstance_r1* GI)
+	{
+		GI->ContentTransitionMountBaseline = TSet<int64>(UZeroPay_PakEngine::Get()->GetMountedModIDs());
+		GI->bContentTransitionBaselineValid = true;
+	}
+
+	// A transition failed (or the next one starts after a failed one): release every pak mounted since the transition
+	// began that nobody owns. The selected lobby, its dependencies and everything mounted before stay; owned mods (in
+	// use by the lobby or another game instance) are never released. UnmountPak defers the unmount until no package of
+	// the mod is loaded, so nothing in use is force-unmounted.
+	static void ReleaseTransitionLeftovers(UZeroPay_GameInstance_r1* GI, const TCHAR* Why)
+	{
+		if (!GI || !GI->bContentTransitionBaselineValid)
+		{
+			return;
+		}
+		UZeroPay_PakEngine* Pak = UZeroPay_PakEngine::Get();
+		TArray<FString> Released;
+		for (const int64 ModID : Pak->GetMountedModIDs())
+		{
+			if (!GI->ContentTransitionMountBaseline.Contains(ModID) && !Pak->IsModOwned(ModID) && !Pak->IsModPendingRelease(ModID))
+			{
+				Pak->UnmountPak(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+				Released.Add(FString::Printf(TEXT("UGC%lld"), ModID));
+			}
+		}
+		if (Released.Num() > 0)
+		{
+			UE_LOG(LogZeroPay, Log, TEXT("[Mods] %s: releasing content mounted only for it: %s"), Why, *FString::Join(Released, TEXT(", ")));
+		}
+	}
+
 	static bool CallExecuteLobbyMigration(AActor* ServerLogic, int64 LobbyModID, const FString& Name)
 	{
 		UFunction* Fn = ServerLogic ? ServerLogic->FindFunction(TEXT("ExecuteLobbyMigration")) : nullptr;
@@ -470,8 +503,19 @@ bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldCo
 	{
 		return true;
 	}
+	if (GI->LobbyState == EZeroPayLobbyState::Activating && !GI->bLobbyActivationCallPending
+		&& FPlatformTime::Seconds() - GI->LobbyActivationStartSeconds < 120.0)
+	{
+		// The lobby's transition is still in progress: its mounts are not touched
+		OutReason = TEXT("The selected lobby is still being prepared; a match can start once it is ready.");
+		return false;
+	}
+
 	GI->bContentTransitionIsLobby = false;
 	GI->bContentTransitionAborted = false;
+
+	// Mounts left by an earlier transition that failed (including late download callbacks after it stopped)
+	ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Previous transition did not complete"));
 
 	if (GI->LobbyState == EZeroPayLobbyState::Activating)
 	{
@@ -479,12 +523,8 @@ bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldCo
 		{
 			GI->bLobbyActivationCallPending = false;
 			GI->bContentTransitionIsLobby = true;
+			ZeroPayLifecycle::TakeTransitionBaseline(GI);
 			return true; // the selected lobby's own transition
-		}
-		if (FPlatformTime::Seconds() - GI->LobbyActivationStartSeconds < 120.0)
-		{
-			OutReason = TEXT("The selected lobby is still being prepared; a match can start once it is ready.");
-			return false;
 		}
 		// The lobby's transition stopped without completing (download or verification error, reported above)
 		ZeroPayLifecycle::MarkLobbyFailed(GI, TEXT("its content could not be downloaded, verified or mounted (see the messages above)."));
@@ -497,6 +537,7 @@ bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldCo
 		ZeroPayLifecycle::Report(OutReason, true);
 		return false;
 	}
+	ZeroPayLifecycle::TakeTransitionBaseline(GI);
 	return true;
 }
 
@@ -592,6 +633,7 @@ bool UZeroPay_ModLifecycleLibrary::CommitServerTravelContent(const UObject* Worl
 		{
 			ZeroPayLifecycle::Report(OutReason, true);
 		}
+		ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Transition refused"));
 		return false;
 	}
 
@@ -630,7 +672,8 @@ bool UZeroPay_ModLifecycleLibrary::CommitServerTravelContent(const UObject* Worl
 		}
 		if (!OutReason.IsEmpty())
 		{
-			ZeroPayLifecycle::MarkLobbyFailed(GI, OutReason);
+			ZeroPayLifecycle::MarkLobbyFailed(GI, OutReason); // also releases the lobby claims made above
+			ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Selected lobby refused"));
 			return false;
 		}
 
@@ -650,15 +693,21 @@ bool UZeroPay_ModLifecycleLibrary::CommitServerTravelContent(const UObject* Worl
 	}
 	else
 	{
+		const FString GameplayOwner = ZeroPayLifecycle::OwnerKey(GI, EZeroPayModContentRole::Gameplay);
+		const TSet<int64> OwnedBefore(UZeroPay_PakEngine::Get()->GetOwnedMods(GameplayOwner));
 		FString ClaimError;
 		if (!ClaimModContent(WorldContextObject, IDs, EZeroPayModContentRole::Gameplay, ClaimError))
 		{
 			OutReason = FString::Printf(TEXT("The match was not started: its content is not mounted (%s)."), *ClaimError);
 			ZeroPayLifecycle::Report(OutReason, true);
+			UZeroPay_PakEngine::Get()->ReleaseOwner(GameplayOwner, &OwnedBefore); // only the claims made just now
+			ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Match refused"));
 			return false;
 		}
 	}
 
+	// Committed: everything this transition uses is owned now
+	GI->bContentTransitionBaselineValid = false;
 	GI->bContentTransitionIsLobby = false;
 	RefreshSessionModContent(World);
 	return true;
@@ -682,6 +731,7 @@ void UZeroPay_ModLifecycleLibrary::ReleaseServerTravelContent(const UObject* Wor
 			UZeroPay_PakEngine::Get()->UnmountPak(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
 		}
 	}
+	ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Server transition failed"));
 	RefreshSessionModContent(GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr);
 }
 
@@ -698,6 +748,9 @@ void UZeroPay_ModLifecycleLibrary::AbortContentTransition(const UObject* WorldCo
 		GI->bContentTransitionIsLobby = false;
 		ZeroPayLifecycle::MarkLobbyFailed(GI, FString::Printf(TEXT("its content could not be downloaded or verified (%s)."), *Reason.TrimStartAndEnd()));
 	}
+	// The baseline stays valid: a download callback that still mounts a pak after this is released by the next
+	// BeginContentTransition
+	ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Transition stopped after an error"));
 }
 
 void UZeroPay_ModLifecycleLibrary::ReleaseGameplayContent(const UObject* WorldContextObject)
