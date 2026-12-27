@@ -3,6 +3,7 @@
 #pragma once
 
 #include "IPlatformFilePak.h"
+#include "Containers/Ticker.h"
 #include "CoreMinimal.h"
 #include "ModSupport/ZeroPay_ModGlobal.h"
 #include "ZeroPay_PakEngine.generated.h"
@@ -20,9 +21,28 @@ public:
     UFUNCTION(BlueprintCallable, Category = "ZeroPay Pak Management")
     static bool MountPak(const FString& PakFilePath, const FString& MountPoint, int32 PakOrder = 0);
 
-    /* Unmounts a previously mounted PAK file */
+    /* Releases (unmounts) a PAK file mounted by MountPak. The unmount is deferred until nothing uses the mod's content
+       any more (no async loading, no loaded package under its /Game/ZeroPayMods/UGC<ID>/ root), so it is safe to call
+       while the mod's level is still up. Repeat calls and paks that are not mounted are ignored (returns true). */
     UFUNCTION(BlueprintCallable, Category = "ZeroPay Pak Management")
     static bool UnmountPak(const FString& PakFilePath);
+
+    /* Releases a mod's pak for this platform (see UnmountPak): used when a match is over. Safe to call repeatedly,
+       for shared dependencies and for mods that were never mounted. */
+    UFUNCTION(BlueprintCallable, Category = "ZeroPay Pak Management")
+    static void QueueModContentRelease(int64 ModID);
+
+    /* True while the mod's pak (this platform) is mounted through MountPak */
+    UFUNCTION(BlueprintPure, Category = "ZeroPay Pak Management")
+    static bool IsModPakMounted(int64 ModID);
+
+    /* Number of paks mounted through MountPak, and of releases still waiting for their content to be unused */
+    UFUNCTION(BlueprintPure, Category = "ZeroPay Pak Management")
+    static void GetPakMountState(int32& MountedPaks, int32& PendingReleases);
+
+    /* True if the world's level lives in a UGC mod (/Game/ZeroPayMods/) */
+    UFUNCTION(BlueprintPure, Category = "ZeroPay Pak Management")
+    static bool IsUGCLevel(const UWorld* World);
 
 	/* Tests if a supplied path is to a valid Pak file (or not) */
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay Pak Management")
@@ -115,6 +135,25 @@ private:
 #endif
 	FPakPlatformFile* PakPlatformFile = nullptr;
 
+	// Pak bookkeeping (game thread). Keys are normalised full pak paths.
+	struct FPendingPakRelease
+	{
+		FString MountRoot;		// e.g. /Game/ZeroPayMods/UGC123/
+		FString ContentPath;	// e.g. ../../../ZeroPayMods/UGC123/
+		double QueuedTime = 0.0;
+		int32 Attempts = 0;
+		bool bWarned = false;
+	};
+	TSet<FString> MountedPaks;
+	TMap<FString, FPendingPakRelease> PendingReleases;
+	FTSTicker::FDelegateHandle ReleaseTickerHandle;
+
+	static FString NormalisePakPath(const FString& PakFilePath);
+	static bool GetModRootsForPak(const FString& PakFilePath, FString& OutMountRoot, FString& OutContentPath);
+	static int32 CountLoadedPackagesUnder(const FString& MountRoot);
+	bool TryReleaseNow(const FString& Key, FPendingPakRelease& Entry);
+	bool TickPendingReleases(float DeltaTime);
+
 public:
     UZeroPay_PakEngine();
     ~UZeroPay_PakEngine();
@@ -131,6 +170,9 @@ public:
 
     bool MountPak(const FString& PakFilePath, const FString& MountPoint, int32 PakOrder = 0);
     bool UnmountPak(const FString& PakFilePath);
+	bool IsPakMounted(const FString& PakFilePath) const { return MountedPaks.Contains(NormalisePakPath(PakFilePath)); }
+	int32 GetMountedPakCount() const { return MountedPaks.Num(); }
+	int32 GetPendingReleaseCount() const { return PendingReleases.Num(); }
 	bool IsValidMountPak(const FString& PakFilePath);
 
 	void RegisterMountPoint(const FString& RootPath, const FString& ContentPath); 

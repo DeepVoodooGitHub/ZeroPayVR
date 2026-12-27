@@ -11,6 +11,12 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Misc/PackageName.h"
 #include "Serialization/ArrayReader.h"
+#include "ZeroPayMod.h"
+#include "ModSupport/ZeroPay_ModEngine.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "UObject/Package.h"
+#include "UObject/UObjectIterator.h"
 
 UZeroPay_PakEngine* UZeroPay_PakEngine::Instance = nullptr;
 
@@ -22,6 +28,27 @@ bool UZeroPay_PakEngineLibrary::MountPak(const FString& PakFilePath, const FStri
 bool UZeroPay_PakEngineLibrary::UnmountPak(const FString& PakFilePath)
 {
     return UZeroPay_PakEngine::Get()->UnmountPak(PakFilePath) ;
+}
+
+void UZeroPay_PakEngineLibrary::QueueModContentRelease(int64 ModID)
+{
+    UZeroPay_PakEngine::Get()->UnmountPak(GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+}
+
+bool UZeroPay_PakEngineLibrary::IsModPakMounted(int64 ModID)
+{
+    return UZeroPay_PakEngine::Get()->IsPakMounted(GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+}
+
+void UZeroPay_PakEngineLibrary::GetPakMountState(int32& MountedPaks, int32& PendingReleases)
+{
+    MountedPaks = UZeroPay_PakEngine::Get()->GetMountedPakCount();
+    PendingReleases = UZeroPay_PakEngine::Get()->GetPendingReleaseCount();
+}
+
+bool UZeroPay_PakEngineLibrary::IsUGCLevel(const UWorld* World)
+{
+    return World && World->GetOutermost()->GetName().StartsWith(TEXT("/Game/ZeroPayMods/"));
 }
 
 bool UZeroPay_PakEngineLibrary::IsValidMountPak(const FString& PakFilePath)
@@ -141,6 +168,11 @@ UZeroPay_PakEngine::UZeroPay_PakEngine()
 
 UZeroPay_PakEngine::~UZeroPay_PakEngine()
 {
+    if (ReleaseTickerHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(ReleaseTickerHandle);
+    }
+
 #if WITH_EDITOR
     if (OriginalPlatformFile)
     {
@@ -154,11 +186,32 @@ bool UZeroPay_PakEngine::MountPak(const FString& PakFilePath, const FString& Mou
     if (!FPaths::FileExists(PakFilePath))
         return false;
 
+    const FString Key = NormalisePakPath(PakFilePath);
+
+    // Wanted again (e.g. the next match uses the same mod or a shared dependency): keep it, cancel its release
+    if (PendingReleases.Remove(Key) > 0)
+    {
+        UE_LOG(LogZeroPay, Log, TEXT("[Pak] %s requested again: pending release cancelled"), *FPaths::GetCleanFilename(FPaths::GetPath(Key)));
+    }
+
+    // The engine does not reject a second mount of the same pak: never mount one twice
+    if (MountedPaks.Contains(Key))
+    {
+        UE_LOG(LogZeroPay, Log, TEXT("[Pak] Mod %s pak already mounted, not mounting it again"), *FPaths::GetCleanFilename(FPaths::GetPath(Key)));
+        return true;
+    }
+
     bool bResult = false;
     if (MountPoint.Len() > 0)
         bResult = GetPakPlatformFile()->Mount(*PakFilePath, PakOrder, *MountPoint);
     else
         bResult = GetPakPlatformFile()->Mount(*PakFilePath, PakOrder, NULL);
+
+    if (bResult)
+    {
+        MountedPaks.Add(Key);
+        UE_LOG(LogZeroPay, Log, TEXT("[Pak] Mod %s pak mounted (%d mounted)"), *FPaths::GetCleanFilename(FPaths::GetPath(Key)), MountedPaks.Num());
+    }
     return bResult;
 }
 
@@ -209,8 +262,132 @@ FPakPlatformFile* UZeroPay_PakEngine::GetPakPlatformFile()
     return PakPlatformFile;
 }
 
+FString UZeroPay_PakEngine::NormalisePakPath(const FString& PakFilePath)
+{
+    FString Full = FPaths::ConvertRelativePathToFull(PakFilePath);
+    FPaths::NormalizeFilename(Full);
+    return Full;
+}
+
+bool UZeroPay_PakEngine::GetModRootsForPak(const FString& PakFilePath, FString& OutMountRoot, FString& OutContentPath)
+{
+    // Mod paks live in Saved/Mods/<ModID>/<Platform>.pak and mount at /Game/ZeroPayMods/UGC<ModID>/ (see MountPakFiles)
+    const FString ModFolder = FPaths::GetCleanFilename(FPaths::GetPath(NormalisePakPath(PakFilePath)));
+    if (ModFolder.IsEmpty() || !ModFolder.IsNumeric())
+    {
+        return false;
+    }
+    OutMountRoot = FString::Printf(TEXT("/Game/ZeroPayMods/UGC%s/"), *ModFolder);
+    OutContentPath = FString::Printf(TEXT("../../../ZeroPayMods/UGC%s/"), *ModFolder);
+    return true;
+}
+
+int32 UZeroPay_PakEngine::CountLoadedPackagesUnder(const FString& MountRoot)
+{
+    int32 Count = 0;
+    for (TObjectIterator<UPackage> It; It; ++It)
+    {
+        if (It->GetName().StartsWith(MountRoot))
+        {
+            ++Count;
+        }
+    }
+    return Count;
+}
+
 bool UZeroPay_PakEngine::UnmountPak(const FString& PakFilePath)
 {
+    const FString Key = NormalisePakPath(PakFilePath);
+
+    // Not mounted by us (never mounted, already released, editor content): nothing to do
+    if (!MountedPaks.Contains(Key))
+    {
+        PendingReleases.Remove(Key);
+        return true;
+    }
+
+    // Already waiting: repeat requests (shared dependencies, server + listen host) are merged
+    if (PendingReleases.Contains(Key))
+    {
+        return true;
+    }
+
+    FPendingPakRelease Entry;
+    if (!GetModRootsForPak(Key, Entry.MountRoot, Entry.ContentPath))
+    {
+        UE_LOG(LogZeroPay, Warning, TEXT("[Pak] Cannot release %s: not a mod pak path; it stays mounted"), *FPaths::GetCleanFilename(Key));
+        return false;
+    }
+    Entry.QueuedTime = FPlatformTime::Seconds();
+    PendingReleases.Add(Key, Entry);
+    UE_LOG(LogZeroPay, Log, TEXT("[Pak] Release of %s queued: unmounts once nothing uses its content"), *Entry.MountRoot);
+
+    // Content still in use (the mod's level is usually still up): wait on a ticker. Ask for a GC so the old world
+    // and its packages go as soon as they are unreferenced.
+    if (!ReleaseTickerHandle.IsValid())
+    {
+        ReleaseTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &UZeroPay_PakEngine::TickPendingReleases), 1.0f);
+    }
+    return true;
+}
+
+bool UZeroPay_PakEngine::TryReleaseNow(const FString& Key, FPendingPakRelease& Entry)
+{
+    if (IsAsyncLoading())
+    {
+        return false;
+    }
+
+    const int32 InUse = CountLoadedPackagesUnder(Entry.MountRoot);
+    if (InUse > 0)
+    {
+        // Old world not torn down / garbage-collected yet, or something still references the mod
+        if (Entry.Attempts == 1 || Entry.Attempts % 5 == 0)
+        {
+            if (GEngine)
+            {
+                GEngine->ForceGarbageCollection(true);
+            }
+        }
+        if (!Entry.bWarned && Entry.Attempts >= 30)
+        {
+            Entry.bWarned = true;
+            UE_LOG(LogZeroPay, Warning, TEXT("[Pak] %s: %d package(s) still loaded after %d s; release still waiting"), *Entry.MountRoot, InUse, Entry.Attempts);
+        }
+        return false;
+    }
+
+    const bool bUnmounted = GetPakPlatformFile()->Unmount(*Key);
+    FPackageName::UnRegisterMountPoint(Entry.MountRoot, Entry.ContentPath);
+    MountedPaks.Remove(Key);
+    UE_LOG(LogZeroPay, Log, TEXT("[Pak] %s released (unmount %s) after %.1f s; %d pak(s) still mounted"),
+        *Entry.MountRoot, bUnmounted ? TEXT("ok") : TEXT("FAILED"), FPlatformTime::Seconds() - Entry.QueuedTime, MountedPaks.Num());
+    return true;
+}
+
+bool UZeroPay_PakEngine::TickPendingReleases(float DeltaTime)
+{
+    for (auto It = PendingReleases.CreateIterator(); It; ++It)
+    {
+        FPendingPakRelease& Entry = It.Value();
+        ++Entry.Attempts;
+        if (TryReleaseNow(It.Key(), Entry))
+        {
+            It.RemoveCurrent();
+        }
+        else if (Entry.Attempts >= 120)
+        {
+            // Give up: keep it mounted (MountPak will not mount it twice). A later release request retries.
+            UE_LOG(LogZeroPay, Warning, TEXT("[Pak] %s: content still in use after %d s; release abandoned, pak stays mounted"), *Entry.MountRoot, Entry.Attempts);
+            It.RemoveCurrent();
+        }
+    }
+
+    if (PendingReleases.Num() == 0)
+    {
+        ReleaseTickerHandle.Reset();
+        return false; // remove the ticker
+    }
     return true;
 }
 

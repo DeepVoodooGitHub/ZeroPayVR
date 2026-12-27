@@ -165,6 +165,17 @@ bool AZeroPay_MiscSupportUtils::ServerTravel(UObject* WorldContextObject, const 
 	UWorld* const World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
 	if (World)
 	{
+		// ZeroPay: an absolute travel drops the current URL's options, including "listen". A dedicated server build
+		// listens on every map anyway, but a listen-server host (and the editor's in-process PIE server, where
+		// GIsClient is true) would stop accepting connections, so its clients could never reconnect after the
+		// (non-seamless) map change. Keep the host listening. The engine never forwards "listen" to clients.
+		const ENetMode NetMode = World->GetNetMode();
+		const bool bHostThatMustListen = NetMode == NM_ListenServer || (NetMode == NM_DedicatedServer && GIsClient);
+		if (bAbsolute && bHostThatMustListen && !FURL.Contains(TEXT("?listen"), ESearchCase::IgnoreCase))
+		{
+			UE_LOG(LogZeroPay, Log, TEXT("ServerTravel: keeping the host listening across the absolute travel to %s"), *FURL);
+			return World->ServerTravel(FURL + TEXT("?listen"), bAbsolute, bShouldSkipGameNotify);
+		}
 		return World->ServerTravel(FURL, bAbsolute, bShouldSkipGameNotify);
 	}
 

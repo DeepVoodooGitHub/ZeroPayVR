@@ -102,6 +102,20 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "ZeroPay|GameMode|LevelEnd")
 	FZeroPayLevelEndRequestedSignature OnLevelEndRequested;
 
+	// SERVER ONLY - The framework's decision on what follows a level end, called once by RequestLevelEnd (after
+	// OnLevelEndRequested). BP_ZP_GameMode_r1 implements it (return to the lobby); future policies such as restarting
+	// the level or map rotation belong here too. The C++ default only logs. Mods should not need to override it.
+	UFUNCTION(BlueprintNativeEvent, BlueprintAuthorityOnly, Category = "ZeroPay|GameMode|LevelEnd")
+	void HandleLevelEndRequested(EZeroPayLevelEndReason Reason);
+
+	// The server lobby map's short name (Project Settings > Maps & Modes > Server Default Map)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|GameMode|LevelEnd")
+	static FString GetServerLobbyMapName();
+
+	// True if this game mode's world is the server lobby map
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|GameMode|LevelEnd")
+	bool IsServerLobbyLevel() const;
+
 	// ---- Player death (framework -> mods) ----
 
 	// SERVER ONLY - Called by the framework character when a human player's character dies (after it has been

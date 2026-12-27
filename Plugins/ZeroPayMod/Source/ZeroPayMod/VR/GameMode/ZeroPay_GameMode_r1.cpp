@@ -2,6 +2,8 @@
 
 #include "VR/GameMode/ZeroPay_GameMode_r1.h"
 #include "ZeroPayMod.h"
+#include "GameMapsSettings.h"
+#include "Misc/PackageName.h"
 
 
 void AZeroPay_GameMode_r1::PostInitializeComponents()
@@ -90,6 +92,12 @@ void AZeroPay_GameMode_r1::HandleSeamlessTravelPlayer(AController*& C)
 
 bool AZeroPay_GameMode_r1::RequestLevelEnd(EZeroPayLevelEndReason Reason)
 {
+    // Server-authoritative: only the authority's game mode decides (game modes only exist there anyway)
+    if (!HasAuthority())
+    {
+        return false;
+    }
+
     if (LevelEndState != EZeroPayLevelEndState::Running)
     {
         UE_LOG(LogZeroPay, Verbose, TEXT("[LevelEnd] RequestLevelEnd(%s) ignored: an end was already requested (%s)"),
@@ -103,14 +111,29 @@ bool AZeroPay_GameMode_r1::RequestLevelEnd(EZeroPayLevelEndReason Reason)
     UE_LOG(LogZeroPay, Log, TEXT("[LevelEnd] Level end requested (%s) on %s"),
         *UEnum::GetValueAsString(Reason), *GetNameSafe(GetWorld()));
 
-    if (!OnLevelEndRequested.IsBound())
-    {
-        // Requesting is not completing: with no consumer nothing moves the server on yet.
-        UE_LOG(LogZeroPay, Warning, TEXT("[LevelEnd] No framework consumer is bound to OnLevelEndRequested: the server stays on this level"));
-    }
-
     OnLevelEndRequested.Broadcast(Reason);
+
+    // One request -> one decision (repeats were rejected above)
+    HandleLevelEndRequested(Reason);
     return true;
+}
+
+void AZeroPay_GameMode_r1::HandleLevelEndRequested_Implementation(EZeroPayLevelEndReason Reason)
+{
+    // Requesting is not completing: without a Blueprint implementation nothing moves the server on.
+    UE_LOG(LogZeroPay, Warning, TEXT("[LevelEnd] No level-end handler implemented: the server stays on this level"));
+}
+
+FString AZeroPay_GameMode_r1::GetServerLobbyMapName()
+{
+    return FPackageName::GetShortName(UGameMapsSettings::GetGameDefaultMap(EDefaultMapRequestType::Server));
+}
+
+bool AZeroPay_GameMode_r1::IsServerLobbyLevel() const
+{
+    const UWorld* World = GetWorld();
+    // GetMapName strips the PIE prefix
+    return World && UWorld::RemovePIEPrefix(World->GetMapName()) == GetServerLobbyMapName();
 }
 
 bool AZeroPay_GameMode_r1::BeginLevelEndTransition()
