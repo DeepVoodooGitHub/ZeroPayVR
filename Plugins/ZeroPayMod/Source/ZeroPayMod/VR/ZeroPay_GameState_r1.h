@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/GameState.h"
+#include "ModSupport/ZeroPay_ModGlobal.h"
 #include "ZeroPay_GameState_r1.generated.h"
 
 /* ZeroPay (2026-12-27): one mod the server's session uses, as replicated to clients */
@@ -18,6 +19,14 @@ struct FZeroPaySessionModContent
 	// Release version of the server's copy ("" when it predates version tracking)
 	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Mods")
 	FString Version;
+
+	// mod.io file id of the server's copy and the platform it was downloaded for (2026-12-27 review): a client on
+	// the same platform can verify a copy without a release version by its file id
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Mods")
+	int64 FileID = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Mods")
+	FModioPlatform Platform = FModioPlatform::ModIOPlatform_Windows;
 
 	// True for the selected lobby mod and its lobby dependencies; false for the current match's gameplay content
 	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Mods")

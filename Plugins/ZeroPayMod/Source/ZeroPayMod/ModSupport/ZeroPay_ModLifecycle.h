@@ -14,6 +14,22 @@ class UZeroPay_GameInstance_r1;
 class UZeroPayMod_DefinitionDataAsset;
 class UZeroPayMod_SubscribedMod;
 
+// Result of AddUnresolvedDependencies: one exec output each (2026-12-27 review)
+UENUM(BlueprintType)
+enum class EZeroPayDependencyCheck : uint8
+{
+	Missing		UMETA(DisplayName = "Dependencies Missing"),	// added to the dependency list: download and mount them, then check again
+	Complete	UMETA(DisplayName = "All Resolved")
+};
+
+// Result of comparing the server's copy of a mod with this machine's (UZeroPay_ModLifecycleLibrary::CompareModVersions)
+enum class EZeroPayVersionMatch : uint8
+{
+	Same,		// same release version, or the same mod.io file on the same platform
+	Different,	// a different release (or one copy has a release version and the other has none)
+	Unverified	// neither copy has a release version and the platforms differ: the copies cannot be identified
+};
+
 /*
  * ZeroPay mod lifecycle (2026-12-27). Architecture and rules: Docs/ZeroPay_CustomLobbies_ModLifecycle.md.
  *
@@ -25,7 +41,10 @@ class UZeroPayMod_SubscribedMod;
  *  - A pak is unmounted only when no owner is left and nothing uses its content; it is never force-unmounted. A new
  *    match is refused while a release is still waiting, and files of a mounted mod are never replaced.
  *  - Release versions: uploads made by the ZeroPay upload pipeline carry one "zp-r1:<time>" version on every
- *    platform file, so a client can tell whether it has the same release as the server.
+ *    platform file, so a client can tell whether it has the same release as the server. Older uploads are
+ *    compared by file id on the same platform; otherwise they are used but reported as unverified.
+ *  - A lobby-pinned mod with a newer version on mod.io does not stop matches: the match uses the pinned copy and the
+ *    newer version is reported. Matches stop only when content cannot be obtained or replaced (see the doc).
  */
 UCLASS()
 class ZEROPAYMOD_API UZeroPay_ModLifecycleLibrary : public UBlueprintFunctionLibrary
@@ -73,6 +92,14 @@ public:
 	// Mods referenced (transitively) by the ZeroPayDefinitions of the given, mounted mods that are in neither list yet
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
 	static TArray<int64> GetUnresolvedDependencies(const TArray<int64>& MainModIDs, const TArray<int64>& DependencyModIDs);
+
+	// The Blueprint step for the above (one node instead of five, 2026-12-27 review): adds the dependencies the mounted
+	// travel mods and dependencies need, but that DependencyModInfos does not list yet, to DependencyModInfos (named
+	// "Dependency"). "Dependencies Missing" when it added any (download and mount them, then check again), else
+	// "All Resolved". Deeper levels appear as each level is mounted, so the caller repeats until All Resolved.
+	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ZeroPay|Mod Lifecycle", meta = (ArrayParm = "TravelModInfos,DependencyModInfos", ArrayTypeDependentParams = "DependencyModInfos", ExpandEnumAsExecs = "Result"))
+	static void AddUnresolvedDependencies(EZeroPayDependencyCheck& Result, const TArray<int32>& TravelModInfos, UPARAM(ref) TArray<int32>& DependencyModInfos);
+	DECLARE_FUNCTION(execAddUnresolvedDependencies);
 
 	// AttemptServerTravelEvent, before clients are told: refuses the transition if an update was refused, validates a
 	// selected lobby, then claims the content (SelectedLobby while the lobby is being activated, Gameplay otherwise).
@@ -155,8 +182,11 @@ public:
 	static UZeroPay_GameInstance_r1* GetZeroPayGameInstance(const UObject* WorldContextObject);
 	static UZeroPayMod_DefinitionDataAsset* LoadModDefinition(int64 ModID);
 	static FString GetInstalledVersion(int64 ModID);
+	static void GetInstalledVersionInfo(int64 ModID, FString& OutVersion, int64& OutFileID);
 	static bool IsReleaseVersion(const FString& Version);
-	static bool VersionsDiffer(const FString& ServerVersion, const FString& LocalVersion);
+	// Compares the server's copy of a mod with this machine's (2026-12-27 review): release versions identify a release
+	// on every platform; a file id identifies a copy on the same platform; anything else cannot be verified
+	static EZeroPayVersionMatch CompareModVersions(int64 ModID, const FString& ServerVersion, int64 ServerFileID, FModioPlatform ServerPlatform, FString& OutLocalVersion);
 	static void RefreshSessionModContent(UWorld* World);
 
 	// Reads / appends the (ModID, Name) entries of a mod info array property on an object (e.g. the game instance's

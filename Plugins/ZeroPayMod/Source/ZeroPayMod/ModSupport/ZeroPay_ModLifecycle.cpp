@@ -267,6 +267,55 @@ void UZeroPay_ModLifecycleLibrary::AppendModIDsToModInfoArray(TArray<int32>& Mod
 	check(0); // CustomThunk
 }
 
+DEFINE_FUNCTION(UZeroPay_ModLifecycleLibrary::execAddUnresolvedDependencies)
+{
+	P_GET_ENUM_REF(EZeroPayDependencyCheck, Result);
+	Stack.MostRecentProperty = nullptr;
+	Stack.StepCompiledIn<FArrayProperty>(nullptr);
+	void* TravelAddr = Stack.MostRecentPropertyAddress;
+	FArrayProperty* TravelProp = CastField<FArrayProperty>(Stack.MostRecentProperty);
+	Stack.MostRecentProperty = nullptr;
+	Stack.StepCompiledIn<FArrayProperty>(nullptr);
+	void* DependencyAddr = Stack.MostRecentPropertyAddress;
+	FArrayProperty* DependencyProp = CastField<FArrayProperty>(Stack.MostRecentProperty);
+	P_FINISH;
+
+	P_NATIVE_BEGIN;
+	TArray<TPair<int64, FString>> TravelEntries, DependencyEntries;
+	ZeroPayLifecycle::ReadEntries(TravelProp, TravelAddr, TravelEntries);
+	ZeroPayLifecycle::ReadEntries(DependencyProp, DependencyAddr, DependencyEntries);
+	TArray<int64> TravelIDs, DependencyIDs;
+	for (const TPair<int64, FString>& Entry : TravelEntries)
+	{
+		TravelIDs.Add(Entry.Key);
+	}
+	for (const TPair<int64, FString>& Entry : DependencyEntries)
+	{
+		DependencyIDs.Add(Entry.Key);
+	}
+
+	const TArray<int64> Missing = GetUnresolvedDependencies(TravelIDs, DependencyIDs);
+	if (Missing.Num() > 0)
+	{
+		TArray<TPair<int64, FString>> NewEntries;
+		TArray<FString> Names;
+		for (const int64 ModID : Missing)
+		{
+			NewEntries.Emplace(ModID, TEXT("Dependency"));
+			Names.Add(FString::Printf(TEXT("UGC%lld"), ModID));
+		}
+		ZeroPayLifecycle::AppendEntries(DependencyProp, DependencyAddr, NewEntries);
+		UE_LOG(LogZeroPay, Log, TEXT("[Mods] The travel content needs %d more dependenc%s: %s"), Missing.Num(), Missing.Num() == 1 ? TEXT("y") : TEXT("ies"), *FString::Join(Names, TEXT(", ")));
+	}
+	Result = Missing.Num() > 0 ? EZeroPayDependencyCheck::Missing : EZeroPayDependencyCheck::Complete;
+	P_NATIVE_END;
+}
+
+void UZeroPay_ModLifecycleLibrary::AddUnresolvedDependencies(EZeroPayDependencyCheck& Result, const TArray<int32>& TravelModInfos, TArray<int32>& DependencyModInfos)
+{
+	check(0); // CustomThunk
+}
+
 bool UZeroPay_ModLifecycleLibrary::ReadModInfoProperty(UObject* Object, FName PropertyName, TArray<TPair<int64, FString>>& OutEntries)
 {
 	const FArrayProperty* Prop = Object ? FindFProperty<FArrayProperty>(Object->GetClass(), PropertyName) : nullptr;
@@ -313,14 +362,45 @@ UZeroPayMod_DefinitionDataAsset* UZeroPay_ModLifecycleLibrary::LoadModDefinition
 
 FString UZeroPay_ModLifecycleLibrary::GetInstalledVersion(int64 ModID)
 {
+	FString Version;
+	int64 FileID = 0;
+	GetInstalledVersionInfo(ModID, Version, FileID);
+	return Version;
+}
+
+void UZeroPay_ModLifecycleLibrary::GetInstalledVersionInfo(int64 ModID, FString& OutVersion, int64& OutFileID)
+{
 	if (const UZeroPay_PakEngine::FModContentRecord* Record = UZeroPay_PakEngine::Get()->FindContentRecord(ModID))
 	{
-		return Record->PinnedVersion; // the mounted copy
+		OutVersion = Record->PinnedVersion; // the mounted copy
+		OutFileID = Record->PinnedFileID;
+		return;
 	}
-	int64 FileID = 0, Date = 0, Flags = 0;
-	FString Version;
-	UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, FileID, Date, Version, Flags);
-	return Version;
+	int64 Date = 0, Flags = 0;
+	UZeroPay_ModEngine::ReadModStateVersionInfo(ModID, OutFileID, Date, OutVersion, Flags);
+}
+
+EZeroPayVersionMatch UZeroPay_ModLifecycleLibrary::CompareModVersions(int64 ModID, const FString& ServerVersion, int64 ServerFileID, FModioPlatform ServerPlatform, FString& OutLocalVersion)
+{
+	int64 LocalFileID = 0;
+	GetInstalledVersionInfo(ModID, OutLocalVersion, LocalFileID);
+
+	const bool bServerRelease = IsReleaseVersion(ServerVersion);
+	const bool bLocalRelease = IsReleaseVersion(OutLocalVersion);
+	if (bServerRelease && bLocalRelease)
+	{
+		return ServerVersion == OutLocalVersion ? EZeroPayVersionMatch::Same : EZeroPayVersionMatch::Different;
+	}
+	if (bServerRelease != bLocalRelease)
+	{
+		// Release versions were introduced with the upload pipeline: a tagged and an untagged file are never one upload
+		return EZeroPayVersionMatch::Different;
+	}
+	if (ServerPlatform == UZeroPay_ModEngine::GetPlatform() && ServerFileID > 0 && LocalFileID > 0)
+	{
+		return ServerFileID == LocalFileID ? EZeroPayVersionMatch::Same : EZeroPayVersionMatch::Different;
+	}
+	return EZeroPayVersionMatch::Unverified;
 }
 
 bool UZeroPay_ModLifecycleLibrary::IsReleaseVersion(const FString& Version)
@@ -328,12 +408,6 @@ bool UZeroPay_ModLifecycleLibrary::IsReleaseVersion(const FString& Version)
 	return Version.StartsWith(ZeroPayLifecycle::ReleaseVersionPrefix);
 }
 
-bool UZeroPay_ModLifecycleLibrary::VersionsDiffer(const FString& ServerVersion, const FString& LocalVersion)
-{
-	// Only release versions identify the same release across platforms. Older uploads carry a per-platform upload
-	// time, which cannot be compared: those are accepted (as before version tracking).
-	return IsReleaseVersion(ServerVersion) && IsReleaseVersion(LocalVersion) && ServerVersion != LocalVersion;
-}
 
 void UZeroPay_ModLifecycleLibrary::RefreshSessionModContent(UWorld* World)
 {
@@ -432,6 +506,18 @@ bool UZeroPay_ModLifecycleLibrary::RequestModFileReplacement(int64 ModID, FStrin
 	{
 		return true;
 	}
+
+	// 2026-12-27 review: the selected lobby keeps its pinned copy, and so does every match that uses it (a shared
+	// dependency). That does not stop the match; the newer version is reported and used once the lobby is deselected.
+	if (UZeroPay_PakEngine::Get()->IsModPinnedByLobby(ModID))
+	{
+		const UZeroPay_PakEngine::FModContentRecord* Record = UZeroPay_PakEngine::Get()->FindContentRecord(ModID);
+		OutReason = FString::Printf(TEXT("UGC%lld stays at the selected lobby's version '%s' for this match; mod.io has a newer version, which is used after the server restarts (or a new hosted session starts). If the match content needs the newer version, restart the server."),
+			ModID, Record ? *Record->PinnedVersion : TEXT(""));
+		ZeroPayLifecycle::Report(FString::Printf(TEXT("[Mods] %s"), *OutReason), false);
+		return false;
+	}
+
 	PendingRefusals.AddUnique(OutReason);
 	ZeroPayLifecycle::Report(FString::Printf(TEXT("[Mods] A newer version of UGC%lld is available on mod.io but is not used: %s"), ModID, *OutReason), true);
 	return false;

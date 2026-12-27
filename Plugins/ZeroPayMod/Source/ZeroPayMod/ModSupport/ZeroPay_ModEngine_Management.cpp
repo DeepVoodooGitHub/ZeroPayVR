@@ -69,6 +69,10 @@ void UZeroPay_ModEngine::RecordRemoteFileInfo(int64 ModID, FModioPlatform Platfo
     Info.FileID = FileID;
     Info.DateUpdated = DateUpdated;
     Info.Version = Version;
+
+    // 2026-12-27 review: no back-filling of file ids into older state.json files. Their date_updated is the local
+    // install time (UpdateModStateFileViaModInfo), not mod.io's, so the file they hold cannot be identified; such
+    // installs stay "unverified" until reinstalled (a download records the file id).
 }
 
 bool UZeroPay_ModEngine::ReadModStateVersionInfo(int64 ModID, int64& OutFileID, int64& OutDateUpdated, FString& OutVersion, int64& OutCategoryFlags)
@@ -292,6 +296,17 @@ void UZeroPay_ModEngine::WriteModStateFile(int64 ModID, FString DisplayName, int
     JsonObject->SetStringField(TEXT("uncompressed_size"), FString::Printf(TEXT("%lld"), UncompressedSize));
     JsonObject->SetStringField(TEXT("ratings_weighted_aggregate"), FString::Printf(TEXT("%lld"), Ratings));
     JsonObject->SetStringField(TEXT("category"), FString::Printf(TEXT("%lld"), Category));
+
+    // ZeroPay (2026-12-27 review): the server download path has no mod.io tags; keep the category flags an earlier
+    // state recorded, or a Lobby mod updated by a (listen) server would no longer be found as a lobby
+    {
+        int64 OldFileID = 0, OldDate = 0, OldFlags = 0;
+        FString OldVersion;
+        if (ReadModStateVersionInfo(ModID, OldFileID, OldDate, OldVersion, OldFlags) && OldFlags != 0)
+        {
+            JsonObject->SetStringField(TEXT("category_flags"), FString::Printf(TEXT("%lld"), OldFlags));
+        }
+    }
 
     // ZeroPay: the release version of the file just installed (empty when mod.io did not report one)
     if (const ZeroPayModFileInfo::FRemoteFileInfo* Info = ZeroPayModFileInfo::FindByFileID(ModID, ModFileID))

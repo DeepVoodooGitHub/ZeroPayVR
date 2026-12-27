@@ -79,19 +79,23 @@ public:
 		return CategoryNames;
 	}
 
+	// ZeroPay (2026-12-27 review): category flags are bit masks (1 << category), as the ZeroPayDefinition's Bitmask
+	// property, the state.json "category_flags" and HasTagCategory store them. These two used the enum value itself as
+	// the mask (FullMod = 0 never matched; Lobby = 13 tested bits 0, 2 and 3), and Flags was an output-only pin, so
+	// the existing flags were never passed in. Nothing called them; fixed in place.
 	UFUNCTION(BlueprintPure, Category = "ZeroPay|UGC|Tags") 
 	static bool HasUGCTagCategoryFlag(int32 Flags, EUGCTagCategory Flag)
 	{
-		return (Flags & static_cast<int32>(Flag)) != 0;
+		return (Flags & (1 << static_cast<int32>(Flag))) != 0;
 	}
 
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|UGC|Tags") 
-	static void SetUGCTagCategoryFlag(int32& Flags, EUGCTagCategory Flag, bool bEnable)
+	static void SetUGCTagCategoryFlag(UPARAM(ref) int32& Flags, EUGCTagCategory Flag, bool bEnable)
 	{
 		if (bEnable)
-			Flags |= static_cast<int32>(Flag);
+			Flags |= (1 << static_cast<int32>(Flag));
 		else
-			Flags &= ~static_cast<int32>(Flag);
+			Flags &= ~(1 << static_cast<int32>(Flag));
 	}
 
 	/** Convert an integer into an EUGCTagCategory enum. If invalid, returns the first enum value (FullMod). */

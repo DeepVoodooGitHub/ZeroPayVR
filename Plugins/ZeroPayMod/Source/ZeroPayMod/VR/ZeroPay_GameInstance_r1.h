@@ -106,4 +106,5 @@ private:
 	FDelegateHandle PostLoadMapHandle;
 	FTimerHandle ContentRouteTimer;
 	FString LastReportedVersionMismatch;
+	FString LastReportedUnverified;
 };

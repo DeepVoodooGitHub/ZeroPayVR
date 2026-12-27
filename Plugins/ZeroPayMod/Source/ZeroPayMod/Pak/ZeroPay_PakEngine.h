@@ -219,6 +219,8 @@ public:
 	TArray<int64> GetOwnedMods(const FString& OwnerKey) const;
 	const FModContentRecord* FindContentRecord(int64 ModID) const { return ContentRecords.Find(ModID); }
 	bool IsModOwned(int64 ModID) const;
+	// True while a selected lobby owns the mod (its mounted version is pinned for the lobby's lifetime)
+	bool IsModPinnedByLobby(int64 ModID) const;
 
 	// False (with the reason) while the mod is mounted: its files must not be replaced. An unowned mod waiting for
 	// release is given one immediate release attempt first.

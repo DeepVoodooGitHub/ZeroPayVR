@@ -160,6 +160,8 @@ void UZeroPay_GameInstance_r1::BuildSessionModContent(TArray<FZeroPaySessionModC
         Entry.bSelectedLobby = bLobby;
         const UZeroPay_PakEngine::FModContentRecord* Record = Pak->FindContentRecord(ModID);
         Entry.Version = Record ? Record->PinnedVersion : FString();
+        Entry.FileID = Record ? Record->PinnedFileID : 0;
+        Entry.Platform = UZeroPay_ModEngine::GetPlatform();
     };
     for (const int64 ModID : LobbyMods)
     {
@@ -189,19 +191,24 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
     const FString GameKey = UZeroPay_PakEngine::MakeOwnerKey(GetContentOwnerId(), EZeroPayModContentRole::Gameplay);
 
     TSet<int64> LobbySet, GameSet;
-    TArray<FString> LobbyProblems, GameProblems;
+    TArray<FString> LobbyProblems, GameProblems, Unverified;
     for (const FZeroPaySessionModContent& Entry : Content)
     {
         if (Entry.ModID <= 0)
         {
             continue;
         }
-        const FString LocalVersion = UZeroPay_ModLifecycleLibrary::GetInstalledVersion(Entry.ModID);
+        FString LocalVersion;
         TArray<FString>& Problems = Entry.bSelectedLobby ? LobbyProblems : GameProblems;
-        if (UZeroPay_ModLifecycleLibrary::VersionsDiffer(Entry.Version, LocalVersion))
+        const EZeroPayVersionMatch Match = UZeroPay_ModLifecycleLibrary::CompareModVersions(Entry.ModID, Entry.Version, Entry.FileID, Entry.Platform, LocalVersion);
+        if (Match == EZeroPayVersionMatch::Different)
         {
             Problems.Add(FString::Printf(TEXT("UGC%lld (server version '%s', yours '%s')"), Entry.ModID, *Entry.Version, *LocalVersion));
             continue;
+        }
+        if (Match == EZeroPayVersionMatch::Unverified)
+        {
+            Unverified.Add(FString::Printf(TEXT("UGC%lld%s (server '%s', yours '%s')"), Entry.ModID, Entry.bSelectedLobby ? TEXT(" [lobby]") : TEXT(""), *Entry.Version, *LocalVersion));
         }
 
         // Custom lobbies have no standard lobby travel event: mount locally available content here
@@ -226,6 +233,20 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
     Pak->ReleaseOwner(LobbyKey, &LobbySet);
     Pak->ReleaseOwner(GameKey, &GameSet);
     ActiveLobbyModIDs = LobbySet.Array();
+
+    // Copies without release versions (uploaded before zp-r1 tags) on another platform than the server's cannot be
+    // identified: they are used, as before version tracking, but never silently (once per set of mods)
+    const FString UnverifiedReport = FString::Join(Unverified, TEXT(", "));
+    if (UnverifiedReport != LastReportedUnverified)
+    {
+        LastReportedUnverified = UnverifiedReport;
+        if (Unverified.Num() > 0)
+        {
+            const FString Message = FString::Printf(TEXT("Mod versions could not be verified against the server (uploaded without release versions): %s. They are used as they are; if the content differs from the server's, update these mods or ask the author to publish them again."), *UnverifiedReport);
+            UE_LOG(LogZeroPay, Warning, TEXT("[Mods] %s"), *Message);
+            UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, Message, FDebugConsoleLevel::Warn);
+        }
+    }
 
     if (LobbyProblems.Num() == 0 && GameProblems.Num() == 0)
     {
@@ -290,4 +311,5 @@ void UZeroPay_GameInstance_r1::HandleSessionLeft()
     ActiveLobbyModIDs.Reset();
     ActiveLobbyMap.Reset();
     LastReportedVersionMismatch.Reset();
+    LastReportedUnverified.Reset();
 }

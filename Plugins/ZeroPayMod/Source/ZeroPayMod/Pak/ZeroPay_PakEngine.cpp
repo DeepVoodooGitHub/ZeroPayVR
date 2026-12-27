@@ -512,6 +512,21 @@ bool UZeroPay_PakEngine::IsModOwned(int64 ModID) const
     return Record && Record->Owners.Num() > 0;
 }
 
+bool UZeroPay_PakEngine::IsModPinnedByLobby(int64 ModID) const
+{
+    if (const FModContentRecord* Record = ContentRecords.Find(ModID))
+    {
+        for (const FString& Owner : Record->Owners)
+        {
+            if (IsLobbyOwnerKey(Owner))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool UZeroPay_PakEngine::CanReplaceModFiles(int64 ModID, FString& OutReason)
 {
     const FString Key = PakKeyForMod(ModID);
