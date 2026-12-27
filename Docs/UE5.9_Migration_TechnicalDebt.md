@@ -301,6 +301,14 @@ validation have not recurred since their repairs.
      equally possible). Bot shots are not affected (server-authoritative since TDM-3).
    * Related: the client's hit claim is trusted (TDM-3 security note); both belong with the lag-compensation/rewind
      work. Not a double-damage path.
+10. **Custom lobbies / mod lifecycle: deferred parts and pre-existing findings (recorded 2026-12-27).** Details in
+    `Docs/ZeroPay_CustomLobbies_ModLifecycle.md` section 9. Deferred: clients cannot fetch an older pinned file by
+    `file_id` (a version mismatch is reported instead); no lobby rotation scheduler; the hosted-session lobby choice is
+    an unstyled run-time combo box. Pre-existing, not changed: the server verify always asks mod.io for
+    `ModIOPlatform_LinuxServer` files (wrong for a Windows listen host); `files?_limit=1` trusts mod.io's default order
+    for "latest"; `HasUGCTagCategoryFlag`/`SetUGCTagCategoryFlag` use the enum value as the flag; client state files
+    get category `0` and `file_id` `0`; `date_updated` is overwritten with the current time; the installed-mod type
+    filter compares enum names with combo labels (`Full-Mod` vs `FullMod`).
 
 ### TDM gameplay issues (UGC 5199871) – priority list (recorded 2026-12-21; TDM-1/2/5 in progress 2026-12-26)
 
@@ -532,6 +540,11 @@ errors, now recorded as its own issue (deferred item 8 above).
     Blueprints `BP_ZP_GameMode_r1`, `BP_ZP_GameInstance_r1`, `BP_ZP_ServerLobbyLogic` → new Win64, Linux server
     (auto-deploys) and Quest packages. No mod recook for TDM-5 (TDM already calls `RequestLevelEnd`; mods that never
     call it, such as CODz, are unaffected; `BP_TDM_GameMode` and `BP_CODz_GameMode` compile).
+  * **Superseded in part (2026-12-27, custom lobbies and mod lifecycle, uncommitted):** see
+    `Docs/ZeroPay_CustomLobbies_ModLifecycle.md`. Mods now have explicit owners (selected lobby / gameplay); the 120 s
+    release abandonment is removed (a waiting release blocks the next match with its reason instead); matches return
+    to the selected lobby (`GetLobbyDestinationMap`); the host's lobby panels are rebuilt from the restored selection
+    (`WBP_ServerLobbyMain.RestoreHostPanels`), which removes the panel limitation above.
 * **TDM-3: bots' bullets cause no damage.** (Framework: `BP_ZP_GunBase_r1` + `BP_ZP_Bullet_Base_r1`; TDM policy)
   * Chain traced in dedicated-server PIE 2026-12-26 (graphs read per graph; live bullets traced from Python on the
     server and client worlds):
