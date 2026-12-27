@@ -28,16 +28,19 @@ audit work, read `Docs/UE5.9_Migration_ProjectRules.md`. The details live there;
 
 ## Packaging (validated UE 5.9 builds, 2026-12-16)
 
-- Use the project-root scripts: `WindowsCookInConsole.bat`, `LinuxServerCookInConsole.bat` (+ manual
-  `DeployLinuxServer.sh`), `Quest3CookInConsole.bat`. Toolchains, commands and outputs are in
+- Use the project-root scripts: `WindowsCookInConsole.bat`, `LinuxServerCookInConsole.bat` (deploys automatically
+  via `DeployLinuxServer.sh` after a successful build), `Quest3CookInConsole.bat`. Toolchains, commands and outputs are in
   `Docs/UE5.9_Migration_Packaging.md`.
 - Every Android/Quest cook must pass
   `-AdditionalCookerOptions=-PACKAGE=/ZeroPayMod/Oculus/GameInstanceSupport/BP_ZP_GameInstance_OVR_r1` (soft-loaded
   Meta → EOS game instance). Never add it to Windows or Linux builds.
-- Never deploy, install or uninstall automatically. Update Quest with `adb install -r`; never run UAT's generated
+- Never deploy, install or uninstall automatically, except the Linux server below. Update Quest with `adb install -r`; never run UAT's generated
   `Install_*.bat`/`Uninstall_*.bat` (they wipe app data).
 - The Linux server is deployed only to `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer` (VM share `/media/sf_LinuxServer`),
-  keeping `ServerSample.json` and `ZeroPayVR/Saved/Config`.
+  keeping `ServerSample.json`, `ZeroPayVR/Saved/Config` and downloaded mods. User rule (2026-12-27): after every
+  successful Linux server build, the build is copied there at once, replacing the live files without prompting
+  (`LinuxServerCookInConsole.bat` runs `DeployLinuxServer.sh` from Windows Git Bash; the VM only runs the server).
+  A failed build never deploys.
 
 ## Plugins and architecture
 

@@ -39,13 +39,13 @@ Verify the Android SDK with `X:\UE5.9\Engine\Build\BatchFiles\RunUAT.bat Turnkey
 
 ## 3. Packaging scripts (project root)
 
-All scripts build, cook, stage, pak and archive only. None of them deploys, installs or uninstalls anything.
+The scripts build, cook, stage, pak and archive. Only the Linux server script also deploys (user rule, 2026-12-27): after a successful build it replaces the live deployment without prompting. Nothing is ever installed or uninstalled automatically.
 
 | Script | Target | Output | Notes |
 |---|---|---|---|
 | `WindowsCookInConsole.bat` | `ZeroPayVR`, Win64, Development | `I:\GameDev\Builds\Win64_Dev_UE59` | Close Unreal Editor first. |
-| `LinuxServerCookInConsole.bat` | `ZeroPayVRServer`, Linux, Development | `I:\GameDev\Builds\LinuxServer_Dev_UE59` (staging) | Does not touch the live deployment. |
-| `DeployLinuxServer.sh` (Git Bash) | – | `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer` (= `/media/sf_LinuxServer`) | Manual, asks for confirmation that the server is stopped; backs up the deployment; keeps `ServerSample.json` (both copies), `ZeroPayVR/Saved/Config` and downloaded mods (`ZeroPayVR/Saved/Mods`). Use `--drop-mods` after an engine upgrade or mod-format change. |
+| `LinuxServerCookInConsole.bat` | `ZeroPayVRServer`, Linux, Development | `I:\GameDev\Builds\LinuxServer_Dev_UE59` (staging), then the live deployment | After a successful build (UAT exit 0) runs `DeployLinuxServer.sh` automatically; a failed build leaves the live deployment unchanged. Stop the Ubuntu server before building and restart it afterwards. |
+| `DeployLinuxServer.sh` (Git Bash) | – | `I:\GameDev\ZP_Bin_LinuxServer\LinuxServer` (= `/media/sf_LinuxServer`) | Runs on Windows (Git Bash), not on the VM. Called by `LinuxServerCookInConsole.bat`; can also be run by hand. No prompt; backs up the deployment; keeps `ServerSample.json` (both copies), `ZeroPayVR/Saved/Config` and downloaded mods (`ZeroPayVR/Saved/Mods`). Use `--drop-mods` after an engine upgrade or mod-format change. |
 | `Quest3CookInConsole.bat` | `ZeroPayVR`, Android ARM64, ASTC, Development | `I:\GameDev\Builds\Android_ASTC_Dev_UE59\ZeroPayVR-arm64.apk` | Includes the mandatory Quest game-instance cook root (below). |
 
 The exact validated commands (all with `-ScriptsForProject=<uproject> -project=<uproject>`):

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================================================================
 # ZeroPayVR - deploy a staged Linux dedicated server package into the Ubuntu VM share (UE 5.9).
-# Run MANUALLY from Git Bash on Windows, ONLY after the Ubuntu server process has been stopped:
+# Runs on WINDOWS (Git Bash), not on the Ubuntu VM: it writes into the share folder the VM mounts. Called
+# automatically by LinuxServerCookInConsole.bat after every successful build; it can also be run by hand:
 #     bash DeployLinuxServer.sh               ordinary update (same engine version): keeps downloaded mods
 #     bash DeployLinuxServer.sh --drop-mods   engine upgrade / incompatible mod format: mods stay only in the backup
+# * No prompt: the live files are replaced. Stop the Ubuntu server first; a running server keeps the old build
+#   until it is restarted.
 #
 # * Source : I:\GameDev\Builds\LinuxServer_Dev_UE59   (output of LinuxServerCookInConsole.bat)
 # * Target : I:\GameDev\ZP_Bin_LinuxServer\LinuxServer (= /media/sf_LinuxServer on the VM)
@@ -34,16 +37,13 @@ BACKUP=/i/GameDev/Backups/ZP_Bin_LinuxServer_$(date +%Y-%m-%d_%H%M%S)
 [ -f "$NEW/ZeroPayVRServer.sh" ] || { echo "Staged package has no ZeroPayVRServer.sh"; exit 1; }
 [ -d "$LIVE" ] || { echo "Deployment share $LIVE not found"; exit 1; }
 
-echo "This replaces the contents of $LIVE with $NEW."
+echo "Replacing the contents of $LIVE with $NEW."
 echo "The current contents are moved to $BACKUP/LinuxServer."
 if [ "$KEEP_MODS" = 1 ]; then
     echo "Downloaded mods (ZeroPayVR/Saved/Mods) WILL be kept (same-engine update). Use --drop-mods after an engine upgrade."
 else
     echo "Downloaded mods will NOT be restored (--drop-mods); they remain in the backup only."
 fi
-read -r -p "Is the Ubuntu dedicated server STOPPED? Type YES to continue: " ANSWER
-[ "$ANSWER" = "YES" ] || { echo "Aborted; nothing changed."; exit 1; }
-
 # 1. Back up (move) the current deployment contents.
 mkdir -p "$BACKUP/LinuxServer"
 shopt -s dotglob nullglob
