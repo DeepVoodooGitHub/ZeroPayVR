@@ -308,11 +308,11 @@ All TDM issues are grouped here, in the proposed order of investigation.
 
 | Priority | ID | Issue | Status (2026-12-26) |
 |---|---|---|---|
-| 1 | TDM-1 | Late-joining players are not spawned | **Open.** Active-phase joins spawn in dedicated-server PIE; a join after the match ends gets a spectator forever (phase 3 never ends, needs the TDM-5 consumer). VR late join and the user's original failure still unconfirmed. |
+| 1 | TDM-1 | Late-joining players are not spawned | **Open.** Active-phase joins spawn in dedicated-server PIE; a join after the match ends got a spectator forever (phase 3 never ended; the TDM-5 return to lobby, built 2026-12-27, now ends it). VR late join and the user's original failure still unconfirmed. |
 | 2 | TDM-2 | Dead players never respawn | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server).** Quest 3 verification outstanding. |
 | 3 | TDM-3 | Bots' bullets cause no damage | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server)**: bot damage, friendly-fire policy, enemy-only targeting, scoring. Quest 3 verification outstanding. |
 | 4 | TDM-4 | Check that bots simulate reloading | **Fixed; validated in packaged builds 2026-12-27 (Windows client, Linux dedicated server).** Quest 3 verification outstanding. |
-| with 1–2 | TDM-5 | Framework "end level" API for mods | **Request side built and called by TDM (PIE-verified).** Consumer not built. Direction agreed with the user 2026-12-26 (see TDM-5); no automatic travel yet. |
+| with 1–2 | TDM-5 | Framework "end level" API for mods | **Return to lobby built 2026-12-27; passed multiplayer PIE testing (dedicated and listen server). Packaged PAK lifecycle verification (real cooked paks, mod.io downloads, packaged clients) outstanding.** TDM's `TimeLimit` end reason left for a future TDM update (user). |
 
 **Test method (2026-12-26).** Multiplayer PIE in the editor: Play As Client (dedicated server in-process), 2 clients,
 one process, `LVL_GM_TDM_TestHarness`, PIE config options from `BuildPIEConfigOptions` (bots on, 5 min match). PIE
@@ -402,8 +402,8 @@ errors, now recorded as its own issue (deferred item 8 above).
     Completed, TimeLimit, ScoreLimit, Aborted; repeat calls ignored), `BeginLevelEndTransition()` for the consumer,
     `IsLevelEndRequested`, `GetLevelEndState` (Running → EndRequested → Completing), `GetLevelEndReason`, and the
     `OnLevelEndRequested` dispatcher. With nothing bound it logs a warning that the server stays on the level.
-  * **Requesting is not completing.** Until a framework consumer binds `OnLevelEndRequested` and moves the server on,
-    the match-end hang (TDM-1) remains. No travel or restart has been added; the consumer's design is pending a
+  * (Superseded 2026-12-27 by the return-to-lobby consumer below.) **Requesting is not completing.** Until a
+    framework consumer binds `OnLevelEndRequested` and moves the server on, the match-end hang (TDM-1) remains. No travel or restart has been added; the consumer's design is pending a
     decision with the user. Candidates seen: `BP_ZP_ServerLogic` (`AttemptServerTravelEvent`, `ExecuteLobbyMigration`,
     `OnServerTravel`) and the empty `BP_ZP_GameMode_r1.ResetToLobby` function.
   * TDM calls `RequestLevelEnd(TimeLimit)` when `EndTimeout` reaches 0 (`PerSecondTimerEvent`, phase-3 branch; it
@@ -412,6 +412,126 @@ errors, now recorded as its own issue (deferred item 8 above).
   * **Agreed direction (user, 2026-12-26), not built:** the mod only announces that its match has ended (the
     existing `RequestLevelEnd`); the framework or the server configuration decides what happens next: return to the
     lobby, restart the level, or rotate to the next map. No automatic travel or restart until that consumer is designed.
+  * **Investigation 2026-12-27 (read-only; proposal awaiting the user's decisions, nothing changed):**
+    * Lobby → mod: `BP_ZP_ServerLobbyLogic.LaunchGame_SERVER` → `BP_ZP_ServerLogic.ExecuteLobbyMigration` (verify,
+      download and mount the mod paks plus dependencies) → `AttemptServerTravelEvent` (validate the mod's level;
+      `OnServerTravel` → lobby `TravelEvent_SERVER/MULTICAST`: travel info stored in the game instance, clients mount
+      the paks or go to the main menu to download; `GI.RegisterGameModeConfigOptions`; `GI.ModIDs`; 3 s; then
+      `ServerTravel(level, absolute)`). Travel is **non-seamless** (`bUseSeamlessTravel` false in
+      `BP_ZP_GameMode_r1` and TDM): clients reconnect; the EOS session survives and `BP_ZP_ServerLogic` only updates
+      its published properties on the new map. Listen servers host the same lobby map (`?listen`) and use the same path.
+    * Way back today: only error paths. `GI.ResetServer(Mods, Delay, ShouldTravel)` unmounts the paks first, waits,
+      then `ServerTravel("LVL_Server_Lobby_Office")`. `BP_ZP_GameMode_r1.ResetToLobby` is **empty**; it is called
+      after 2 minutes when a level never calls `InitialiseZeroPayVR` (so that fallback does nothing either).
+      Nothing binds `OnLevelEndRequested`.
+    * Cleanup gaps for a return to the lobby: `GI.TravelModDownloadRequired`/`TravelModIDs` stay set
+      (`ClearTravelInformation` runs only on a network error), so the lobby would run the mod's InitUGC objects
+      again (`ZeroPayInitGameMode` → `ExecuteMountedUGCInitObjectsEvent`); `GI.ModIDs` stays set, so the lobby session
+      would still advertise the mod (`BuildModSessionSettings`); mod paks stay mounted on server and clients, and
+      `MountPakFiles` has no already-mounted check (the next match would mount them twice; the engine's `Mount`
+      does not reject duplicates). Unmounting while the mod level is still loaded (as `ResetServer` does) risks
+      failed loads, so it belongs after arrival in the lobby. The lobby settings actor is recreated with defaults
+      (the last config options survive only in the game instance).
+    * TDM: phase 3 shows the scoreboard (`MatchEndPhaseEvent`), counts `EndTimeout` down, then calls
+      `RequestLevelEnd(TimeLimit)` once per second (repeats ignored). No TDM change is needed for the transition.
+  * **User decisions (2026-12-27):** return to the lobby only for now (keep room for same-map restart and map
+    rotation); restore the previous lobby selection; keep the full map change with reconnect (no seamless travel); no
+    extra delay after the mod's own countdown; release the previous mods on server and clients when safe; leave TDM's
+    incorrect `TimeLimit` reason for a future TDM update. No TDM change was made.
+  * **Built 2026-12-27 (framework only; backups of the four Blueprints in
+    `I:\GameDev\Backups\ZeroPayVR_TDM5LevelEnd_2026-12-27`, C++ originals in git):**
+    * C++ `AZeroPay_GameMode_r1`: `RequestLevelEnd` refuses calls without authority, broadcasts `OnLevelEndRequested`
+      and then calls the new native event `HandleLevelEndRequested(Reason)` (BlueprintAuthorityOnly; the C++ default
+      only logs that the server stays on the level). Only the first request reaches it. New pure helpers
+      `GetServerLobbyMapName()` (short name of the project's Server Default Map, `LVL_Server_Lobby_Office`) and
+      `IsServerLobbyLevel()`.
+    * `BP_ZP_GameMode_r1`, graph page "LevelEnd EventGraph": `HandleLevelEndRequested` = the level-end **policy**.
+      Ignored unless the world is a server and not standalone (`IsServer` and not `IsStandalone`: dedicated and
+      listen servers, including the editor's in-process PIE server); ignored in the server lobby itself (no travel
+      loop); otherwise `BeginLevelEndTransition()` (state Completing) → `GI.ReturnToLobby()`. Same-map restart or
+      rotation would be chosen here later. `ResetToLobby` (the 2-minute fallback for a level that never calls
+      `InitialiseZeroPayVR`, empty before) now calls `RequestLevelEnd(Aborted)`, so it uses the same single path.
+    * `BP_ZP_GameInstance_r1`:
+      * Saved lobby selection, kept apart from the travel state: `HasSavedLobbySettings`, `SavedLobbySettings`,
+        `SavedLobbyConfigOptions`, set by `SaveLobbySelections(Settings, Options)`.
+      * `ReleaseTravelMods()`: queues the release of every `TravelModIDs` and `ModIDs` entry (dependencies included)
+        through `ZeroPay_PakEngineLibrary.QueueModContentRelease`, then `ClearTravelInformation`, clears
+        `TravelModIDs` and `EnteredTravelLevel`. The saved lobby selection is not touched.
+      * `ReturnToLobby()` (server): `ReleaseTravelMods`, clears `ModIDs` (the session's advertised mods), then
+        `ServerTravel(GetServerLobbyMapName(), absolute)` with the existing non-seamless travel.
+      * `K2_OnClientMapLoaded` (graph page "Travel EventGraph", clients only): while a travel is active, loading a UGC
+        level (`/Game/ZeroPayMods/...`) sets `EnteredTravelLevel`; loading a non-UGC level afterwards (the lobby after
+        a match, or the main menu after a disconnect) calls `ReleaseTravelMods`. The download-and-rejoin flow
+        (client goes to the main menu before it ever entered the level) keeps its travel information.
+      * `HandleNetworkError` now calls `ReleaseTravelMods` instead of `ClearTravelInformation`.
+    * `BP_ZP_ServerLobbyLogic`: `LaunchGame_SERVER` calls `GI.SaveLobbySelections` just before
+      `ExecuteLobbyMigration`. New `RestoreSavedLobbySelections` (sets only the replicated `ServerLobbySettings` and
+      `GameModeConfigOptions`; nothing is mounted, downloaded or launched) is called from `OnRep_OwningPawn`'s server
+      branch, right after the existing reset: claiming the lobby (listen host: automatically; dedicated: the first
+      pawn in `BP_ZP_ServerLobbyHostZone`) resets the settings to a fresh struct, so a restore at BeginPlay was wiped
+      (and on a listen host it ran before the widget existed). The host can press Start straight away:
+      `LaunchGame` uses the server's settings. Limitation: the host widget's editable panels (game-mode combo box,
+      option list) are not rebuilt from the restored settings (existing `UpdateUIFromServerSettings` only updates the
+      overview and Start button); changing anything there sends the widget's own state, as before.
+    * C++ `UZeroPay_PakEngine` (mount bookkeeping, deferred release). **`UnmountPak` was a stub that returned true and
+      did nothing**, so no mod was ever unmounted, and every match mounted its paks again (the engine's `Mount` does
+      not reject duplicates). Now: `MountPak` keeps a set of mounted pak paths, mounts a pak once ("already mounted")
+      and cancels a pending release of it. `UnmountPak` queues a release instead of unmounting (repeat requests,
+      shared dependencies and the listen host's server + client paths merge into one). A 1 s core ticker releases the
+      pak only when no async load is in flight and no package under the mod's roots
+      (`/Game/ZeroPayMods/UGC<id>/`, the pak's mount folder) is still loaded (forcing a GC on the first attempt and
+      every fifth); then `Unmount` + `UnRegisterMountPoint`. After 120 s it gives up and the pak stays mounted (a later
+      match reuses it). New library functions: `QueueModContentRelease(ModID)`, `IsModPakMounted(ModID)`,
+      `GetPakMountState`, `IsUGCLevel(World)`. `GI.ResetServer` (error paths) now really releases its mods too.
+    * C++ `ZeroPay_MiscSupportUtils::ServerTravel`, found in the PIE tests: an absolute travel drops the URL's
+      options, including `listen`. A dedicated server build listens on every map anyway, but a **listen-server host**
+      (and the editor's in-process PIE server) stopped listening after the map change, so clients could never
+      reconnect. This also affected the existing lobby → mod travel on listen servers. The helper now appends
+      `?listen` for an absolute travel on a listen server (or a dedicated-mode world with `GIsClient`, i.e. PIE); the
+      engine never forwards it to clients. Dedicated server builds are unaffected.
+  * **Sequence (dedicated server):** match ends → mod calls `RequestLevelEnd` (repeats ignored) →
+    `HandleLevelEndRequested` → `BeginLevelEndTransition` → `GI.ReturnToLobby` → mods queued for release, session
+    mods cleared → `ServerTravel(lobby)` → clients reconnect (non-seamless), load the lobby, release their mods and
+    travel state → server lobby `ServerLogic` updates the session → the host claims the lobby → previous selection
+    restored → old level torn down, GC → paks unmounted when nothing uses them.
+  * **PIE results 2026-12-27** (dedicated server + 2 clients, and listen server + 1 client; mods are editor content in
+    PIE, so nothing is pak-mounted and the release path is a no-op there; travel info faked on the clients where the
+    lobby's multicast would set it; the lobby → mod step after verification and mounting was driven from Python because
+    the real launch needs mod.io and would mount the cooked pak inside the editor):
+    * TDM → lobby (dedicated): one "[LevelEnd] requested" and one "transition started" line for three requests in one
+      frame plus repeats a second later (repeats return false); one `ProcessServerTravel`; both clients reconnected
+      ("Join succeeded"), each got a `BP_ZP_DesktopCharacter_r1` in the lobby, the server world runs
+      `BP_ZP_GameMode_r1`; both clients logged "Left the match level" and cleared their travel state.
+    * Lobby → TDM → lobby → TDM → lobby (dedicated, then listen): every travel reconnected all clients; selection
+      saved on launch; after each return the selection (game mode, map, mod IDs, FriendlyFire option) was restored when
+      the host claimed the lobby (listen: automatically; dedicated: pawn moved into the host zone) and replicated to the
+      clients; restoring started nothing (no migration, download or travel log).
+    * `RequestLevelEnd` + `ResetToLobby` in the same frame in TDM: one transition. In the lobby both are ignored
+      ("Ignored: already in the server lobby"), no travel.
+    * Pak bookkeeping (editor, dummy paks built with UnrealPak in the scratch folder): duplicate mount refused, release
+      deferred, repeated release merged, re-mount cancels a pending release, release completed after 1 s when nothing
+      was loaded; for a mod whose editor content stayed loaded the release waited, warned at 30 s and gave up at
+      120 s leaving the pak mounted, as designed.
+    * Not seen as new: "Failed to create server session" (PIE has no EOS login), `GetCurrentSessionInfo: Session not
+      found`, the ABP `TryGetPawnOwner` errors, and in PIE the server game instance shows a faked travel entry
+      ("EditorLocalTest") again after every map load (existing PIE-only `ZeroPayInitGameMode` behaviour).
+    * A Live Coding patch of the ServerTravel change crashed the editor at the next PIE start (access violation in
+      ntdll); after a normal build the same code ran without problems. Treat as a Live Coding artefact.
+  * **Remaining packaged tests (TDM-5):**
+    * Windows clients + Linux dedicated server: full match → scoreboard → countdown → lobby, then (a) the same mod again
+      and (b) a different mod; each time check that clients reconnect and spawn, the host gets the previous selection,
+      and the server log shows one level end, "[Pak] … pak mounted" once per mod per match (no "already mounted" on the
+      second match unless a release was abandoned) and "[Pak] … released (unmount ok)" after the return.
+    * The same on a listen-server host (Windows) with one client: host keeps listening, client reconnects.
+    * Quest 3 client in the cycle (also checks the open "Lobby-to-mod travel" Quest mount issue).
+    * Session browser after the return: the lobby should no longer list the previous mod. EOS session updates may not
+      remove old `MID_`/`MSN_` attributes; check and record.
+    * Host widget: with the restored selection, Start works without touching the panels; record how the panels look.
+    * A client that downloads the mod during the lobby → mod travel (main menu, then rejoin) still joins the match.
+  * **Rebuild needs:** C++ (`ZeroPay_GameMode_r1`, `ZeroPay_PakEngine`, `ZeroPay_MiscSupportUtils`) and the
+    Blueprints `BP_ZP_GameMode_r1`, `BP_ZP_GameInstance_r1`, `BP_ZP_ServerLobbyLogic` → new Win64, Linux server
+    (auto-deploys) and Quest packages. No mod recook for TDM-5 (TDM already calls `RequestLevelEnd`; mods that never
+    call it, such as CODz, are unaffected; `BP_TDM_GameMode` and `BP_CODz_GameMode` compile).
 * **TDM-3: bots' bullets cause no damage.** (Framework: `BP_ZP_GunBase_r1` + `BP_ZP_Bullet_Base_r1`; TDM policy)
   * Chain traced in dedicated-server PIE 2026-12-26 (graphs read per graph; live bullets traced from Python on the
     server and client worlds):
@@ -544,7 +664,7 @@ successful build. **Quest 3 verification remains outstanding** (the Quest items 
   `BP_TDM_PlayerCharacter_VR`, `BP_TDM_PlayerController`) need a UE 5.9 mod recook and upload of UGC5199871 after the
   new base game is deployed (the mod calls the new framework functions). Other mods: no recook needed for these
   changes (the framework additions are additive), but run the pending DebugMod / Der Riese / GunRange regression tests
-  on the new packages. TDM-5 (end-level transition) remains deferred.
+  on the new packages. TDM-5 (end-level transition): built 2026-12-27, see its own rebuild and test notes.
 
 Related framework issues that also show up in TDM, kept under their own entries and not ranked here: a departed
 player's pawn stays in the world (deferred item 6 above), and a connected Quest client does not mount the mod when the
