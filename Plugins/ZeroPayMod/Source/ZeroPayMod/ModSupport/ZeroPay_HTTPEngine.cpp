@@ -119,7 +119,7 @@ void UZeroPayModAsync_GetModioFile::StartModioGetFilesRequest(int64 ModID, FModi
             }
         });
 
-    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/files?api_key=%s&_limit=1"), *FGameID, *FGameID, ModID, *ZeroPayModIO::GetApiKey());
+    FString URL = FString::Printf(TEXT("https://g-%s.modapi.io/v1/games/%s/mods/%lld/files?api_key=%s&_sort=-id&_limit=20"), *FGameID, *FGameID, ModID, *ZeroPayModIO::GetApiKey());
     Request->SetURL(URL);
     switch (Platform)
     {
@@ -145,10 +145,44 @@ void UZeroPayModAsync_GetModioFile::ParseModioFilesJSON(FString ResponseString)
         const TArray<TSharedPtr<FJsonValue>>* DataArray;
         if (JsonObject->TryGetArrayField(TEXT("data"), DataArray) && DataArray->Num() > 0)
         {
-            // Get the first object in "data"
-            const TSharedPtr<FJsonObject> FirstDataObject = (*DataArray)[0]->AsObject();
+            // ZeroPay (2026-12-27 review): with platform filtering (enabled for this game) and the X-Modio-Platform
+            // header, mod.io returns only the file that is live for that platform (checked against the mod's
+            // platforms[].modfile_live). The newest-first sort and this check make sure a file for another platform,
+            // or one not approved for this one, is never used should that change: such a lookup fails instead.
+            const TCHAR* PlatformName = RequestedPlatform == FModioPlatform::ModIOPlatform_Android ? TEXT("android")
+                : RequestedPlatform == FModioPlatform::ModIOPlatform_LinuxServer ? TEXT("linux") : TEXT("windows");
+            TSharedPtr<FJsonObject> FirstDataObject;
+            for (const TSharedPtr<FJsonValue>& Value : *DataArray)
+            {
+                const TSharedPtr<FJsonObject> File = Value.IsValid() ? Value->AsObject() : nullptr;
+                const TArray<TSharedPtr<FJsonValue>>* Platforms = nullptr;
+                if (!File.IsValid() || !File->TryGetArrayField(TEXT("platforms"), Platforms))
+                {
+                    continue;
+                }
+                for (const TSharedPtr<FJsonValue>& PlatformValue : *Platforms)
+                {
+                    const TSharedPtr<FJsonObject> Entry = PlatformValue.IsValid() ? PlatformValue->AsObject() : nullptr;
+                    FString Name;
+                    int32 Status = -1;
+                    if (Entry.IsValid() && Entry->TryGetStringField(TEXT("platform"), Name) && Entry->TryGetNumberField(TEXT("status"), Status)
+                        && Name.Equals(PlatformName, ESearchCase::IgnoreCase) && Status == 1 /* approved */)
+                    {
+                        FirstDataObject = File;
+                        break;
+                    }
+                }
+                if (FirstDataObject.IsValid())
+                {
+                    break;
+                }
+            }
 
-            if (FirstDataObject.IsValid())
+            if (!FirstDataObject.IsValid())
+            {
+                HandleRequestCompleted(false, FString::Printf(TEXT("mod.io has no file approved for %s for this mod"), PlatformName), TEXT(""), 0, 0, 0, TEXT(""));
+            }
+            else
             {
                 // Extract "id"
                 FString DataString;
