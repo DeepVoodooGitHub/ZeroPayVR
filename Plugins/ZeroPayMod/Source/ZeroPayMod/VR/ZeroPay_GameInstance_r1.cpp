@@ -192,6 +192,7 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
 
     TSet<int64> LobbySet, GameSet;
     TArray<FString> LobbyProblems, GameProblems, Unverified;
+    int32 LobbyVersionProblems = 0;
     for (const FZeroPaySessionModContent& Entry : Content)
     {
         if (Entry.ModID <= 0)
@@ -204,6 +205,7 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
         if (Match == EZeroPayVersionMatch::Different)
         {
             Problems.Add(FString::Printf(TEXT("UGC%lld (server version '%s', yours '%s')"), Entry.ModID, *Entry.Version, *LocalVersion));
+            LobbyVersionProblems += Entry.bSelectedLobby ? 1 : 0;
             continue;
         }
         if (Match == EZeroPayVersionMatch::Unverified)
@@ -211,7 +213,7 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
             Unverified.Add(FString::Printf(TEXT("UGC%lld%s (server '%s', yours '%s')"), Entry.ModID, Entry.bSelectedLobby ? TEXT(" [lobby]") : TEXT(""), *Entry.Version, *LocalVersion));
         }
 
-        // Custom lobbies have no standard lobby travel event: mount locally available content here
+        // Every lobby: locally available content is mounted here (the lobby travel events only show messages)
         if (!Pak->IsModMounted(Entry.ModID))
         {
             FString MountError;
@@ -261,7 +263,16 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
     }
     LastReportedVersionMismatch = Report;
 
-    if (LobbyProblems.Num() > 0 || !UZeroPay_ModLifecycleLibrary::IsSessionLobbyWorld(World))
+    // 2026-12-28: routing rules in UZeroPay_ModLifecycleLibrary::DecideContentRoute (published transition from a
+    // lobby: main menu download and rejoin; a different version of the running lobby, or a mismatch inside a match:
+    // disconnect)
+    const AZeroPay_GameState_r1* GS = World->GetGameState<AZeroPay_GameState_r1>();
+    const bool bTravelPublished = GS && GS->SessionTravel.bActive;
+    const bool bEnteringLobby = bTravelPublished && LobbyModID > 0 && GS->SessionTravel.ModIDs.Contains(LobbyModID);
+    const UZeroPay_ModLifecycleLibrary::EContentRoute Route = UZeroPay_ModLifecycleLibrary::DecideContentRoute(
+        UZeroPay_ModLifecycleLibrary::IsSessionLobbyWorld(World), bTravelPublished, bEnteringLobby,
+        LobbyProblems.Num(), LobbyVersionProblems, GameProblems.Num());
+    if (Route == UZeroPay_ModLifecycleLibrary::EContentRoute::Disconnect)
     {
         // The server keeps its lobby content at the version it started with; a different copy cannot be substituted
         const FString Message = LobbyProblems.Num() > 0
@@ -276,19 +287,70 @@ void UZeroPay_GameInstance_r1::HandleSessionModContent(UWorld* World, const TArr
         return;
     }
 
-    // In the lobby, before the match: go through the main menu, which downloads the match content and rejoins
-    // (the standard lobby's travel event has stored the session and mods to rejoin with)
-    const FString Message = FString::Printf(TEXT("The next match needs content you do not have at the server's version: %s. Downloading it and rejoining."), *Report);
+    // In the lobby, before the transition: go through the main menu, which downloads the destination content and
+    // rejoins. The travel information comes from the server's published transition (GameState SessionTravel); it is
+    // stored again right before leaving, so the main menu never acts on an older or cancelled transition.
+    const FString Message = FString::Printf(TEXT("The server is moving to content you do not have at its version: %s. Downloading it and rejoining."), *Report);
     UE_LOG(LogZeroPay, Warning, TEXT("[Mods] %s"), *Message);
     UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, Message, FDebugConsoleLevel::Warn);
     TWeakObjectPtr<UWorld> WeakWorld(World);
-    World->GetTimerManager().SetTimer(ContentRouteTimer, FTimerDelegate::CreateLambda([WeakWorld]()
+    TWeakObjectPtr<UZeroPay_GameInstance_r1> WeakThis(this);
+    World->GetTimerManager().SetTimer(ContentRouteTimer, FTimerDelegate::CreateLambda([WeakWorld, WeakThis]()
     {
-        if (UWorld* W = WeakWorld.Get())
+        UWorld* W = WeakWorld.Get();
+        UZeroPay_GameInstance_r1* Self = WeakThis.Get();
+        if (!W || !Self)
         {
-            UGameplayStatics::OpenLevel(W, FName(*UGameMapsSettings::GetGameDefaultMap()));
+            return;
         }
+        const AZeroPay_GameState_r1* State = W->GetGameState<AZeroPay_GameState_r1>();
+        if (State && State->SessionTravel.bActive)
+        {
+            Self->AppliedTravelState.Reset(); // apply again, whatever was applied before
+            Self->HandleSessionTravel(W, State->SessionTravel);
+        }
+        else
+        {
+            // No transition to rejoin: the main menu must not act on older travel information
+            UZeroPay_ModLifecycleLibrary::ClearTravelInformation(Self);
+            UE_LOG(LogZeroPay, Warning, TEXT("[Travel] No published transition: leaving without rejoin information"));
+        }
+        UGameplayStatics::OpenLevel(W, FName(*UGameMapsSettings::GetGameDefaultMap()));
     }), 1.5f, false);
+}
+
+void UZeroPay_GameInstance_r1::HandleSessionTravel(UWorld* World, const FZeroPaySessionTravel& Travel)
+{
+    if (!World || World->GetNetMode() != NM_Client)
+    {
+        return; // servers and listen hosts store their own travel information (ServerLogic, PublishServerTravel)
+    }
+    const AGameStateBase* State = World->GetGameState();
+    if (AppliedTravelState.Get() == State && AppliedTravelSequence == Travel.Sequence)
+    {
+        return; // applied already
+    }
+    AppliedTravelState = const_cast<AGameStateBase*>(State);
+    AppliedTravelSequence = Travel.Sequence;
+
+    if (Travel.bActive)
+    {
+        TArray<TPair<int64, FString>> Mods;
+        for (int32 i = 0; i < Travel.ModIDs.Num(); ++i)
+        {
+            Mods.Emplace(Travel.ModIDs[i], Travel.ModNames.IsValidIndex(i) ? Travel.ModNames[i] : FString::Printf(TEXT("UGC%lld"), Travel.ModIDs[i]));
+        }
+        UZeroPay_ModLifecycleLibrary::SetTravelInformation(this, Travel.SessionID, Mods);
+        UE_LOG(LogZeroPay, Log, TEXT("[Travel] Travel information received from the server: %d mod(s)%s"), Mods.Num(), Travel.SessionID.IsEmpty() ? TEXT(", no session id") : TEXT(""));
+    }
+    else
+    {
+        // The server stopped the transition: no download-and-rejoin for it
+        World->GetTimerManager().ClearTimer(ContentRouteTimer);
+        LastReportedVersionMismatch.Reset();
+        UZeroPay_ModLifecycleLibrary::ClearTravelInformation(this);
+        UE_LOG(LogZeroPay, Log, TEXT("[Travel] The server cancelled the transition: travel information cleared"));
+    }
 }
 
 void UZeroPay_GameInstance_r1::HandleSessionLeft()

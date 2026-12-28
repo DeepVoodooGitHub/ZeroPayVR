@@ -33,6 +33,34 @@ struct FZeroPaySessionModContent
 	bool bSelectedLobby = false;
 };
 
+/* ZeroPay (2026-12-28): the server transition in progress, as replicated to clients. Published when the transition is
+   committed (ServerLogic AttemptServerTravelEvent, before OnServerTravel); every client stores it as its travel
+   information (where to rejoin and which mods to download) before it can be sent to the main menu. */
+USTRUCT(BlueprintType)
+struct FZeroPaySessionTravel
+{
+	GENERATED_BODY()
+
+	// Changes with every publish or cancel in this world (clients apply each value once)
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Travel")
+	int32 Sequence = 0;
+
+	// False when no transition is in progress, or the last one was cancelled after an error
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Travel")
+	bool bActive = false;
+
+	// The server's session (rejoin target)
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Travel")
+	FString SessionID;
+
+	// The destination's mods (main mods and their dependencies), with the names the server uses
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Travel")
+	TArray<int64> ModIDs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZeroPay|Travel")
+	TArray<FString> ModNames;
+};
+
 /**
  * 
  */
@@ -54,10 +82,21 @@ public:
 	UPROPERTY(Replicated, BlueprintReadOnly, Category = "ZeroPay|Mods")
 	int64 SessionLobbyModID = 0;
 
+	// The server transition in progress (see FZeroPaySessionTravel)
+	UPROPERTY(ReplicatedUsing = OnRep_SessionTravel, BlueprintReadOnly, Category = "ZeroPay|Travel")
+	FZeroPaySessionTravel SessionTravel;
+
 	// SERVER: rebuild SessionModContent from the game instance's mount ownership
 	void RefreshSessionModContent();
+
+	// SERVER: publish / cancel the transition in progress
+	void PublishSessionTravel(const FString& SessionID, const TArray<TPair<int64, FString>>& Mods);
+	void CancelSessionTravel();
 
 protected:
 	UFUNCTION()
 	void OnRep_SessionModContent();
+
+	UFUNCTION()
+	void OnRep_SessionTravel();
 };

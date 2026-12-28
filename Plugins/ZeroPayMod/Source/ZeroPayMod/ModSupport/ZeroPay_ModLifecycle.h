@@ -116,6 +116,40 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
 	static void AbortContentTransition(const UObject* WorldContextObject, const FString& Reason);
 
+	// ServerLogic AttemptServerTravelEvent, after CommitServerTravelContent succeeded and before OnServerTravel
+	// (2026-12-28): records the destination as the server's travel information (game instance SetTravelInformation)
+	// and publishes it to clients (GameState SessionTravel), so every lobby gets the same client travel handling.
+	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject", ArrayParm = "TravelModInfos"))
+	static void PublishServerTravel(const UObject* WorldContextObject, const TArray<int32>& TravelModInfos);
+	DECLARE_FUNCTION(execPublishServerTravel);
+	// The same with mod ids only (names become "UGC<id>"); for tools and tests
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static void PublishServerTravelModIDs(const UObject* WorldContextObject, const TArray<int64>& ModIDs);
+	// The mod ids of this game instance's travel information (empty when none is set)
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static TArray<int64> GetTravelInformationModIDs(const UObject* WorldContextObject);
+
+	// Game mode initialisation (ExecuteMountedUGCInitObjectsEvent, server) (2026-12-28): runs the InitUGCObject of
+	// every mod that belongs to this world, once per world: the gameplay content (main mods and dependencies, shared
+	// ones included) in a match level, the selected lobby's content in the active custom lobby, nothing in the
+	// standard lobby. Lobby-only mods are never initialised in a match because they stay mounted. Returns false only
+	// in the editor when the lifecycle knows no content for the world (the caller keeps its editor test path).
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool RunWorldInitObjects(const UObject* WorldContextObject);
+
+	// Client (2026-12-28): what to do when session content is missing or different (HandleSessionModContent)
+	enum class EContentRoute : uint8 { None, Disconnect, MainMenuRejoin };
+	static EContentRoute DecideContentRoute(bool bInLobby, bool bTravelPublished, bool bEnteringLobby, int32 LobbyProblems, int32 LobbyVersionProblems, int32 GameProblems);
+
+	// The mods that belong to a world (see RunWorldInitObjects), sorted, without duplicates
+	static TArray<int64> SelectWorldContent(bool bMatchWorld, bool bActiveLobbyWorld, const TArray<int64>& GameplayOwned, const TArray<int64>& LobbyMods);
+	// The mods of the list whose ZeroPayDefinition names an InitUGCObject
+	static TArray<int64> FilterModsWithInitObject(const TArray<int64>& ModIDs);
+
+	// Game instance travel information (its Blueprint SetTravelInformation / ClearTravelInformation)
+	static bool SetTravelInformation(UObject* GameInstance, const FString& SessionID, const TArray<TPair<int64, FString>>& Mods);
+	static bool ClearTravelInformation(UObject* GameInstance);
+
 	// End of a match (ReturnToLobby / ReleaseTravelMods): releases the gameplay content, keeps the lobby's
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
 	static void ReleaseGameplayContent(const UObject* WorldContextObject);

@@ -3,6 +3,8 @@
 Status 2026-12-27: implemented and tested in the editor (PIE and simulated fixtures). Committed locally
 (fd25225, 6a8bd05, 4cd3d74, 7218c2e) and focused-review corrections (§10) committed separately after them; not pushed. **Not packaged.**
 No production lobby mod exists yet. Packaged tests are listed in section 9.
+Update 2026-12-28: generic travel information and mod initialisation for every lobby (§10.5), committed locally;
+packaged testing is pending.
 
 Terms used in this document and in the code:
 
@@ -26,6 +28,12 @@ Terms used in this document and in the code:
                        └─ gameplay: claim Gameplay role, pin versions
                                          │
                       GameState.SessionModContent (replicated) ─► clients: check versions, mount, claim, release rest
+                                         │
+                     PublishServerTravel (server travel information) ─► GameState.SessionTravel (replicated)
+                                         │                               ─► clients: SetTravelInformation, or cleared
+                                    OnServerTravel (presentation only: transit messages, fades)
+                                         │
+                           ServerTravel ─► new world: GameMode init ─► RunWorldInitObjects (InitUGCObjects)
 ```
 
 * **C++ library `UZeroPay_ModLifecycleLibrary`** (`Plugins/ZeroPayMod/Source/ZeroPayMod/ModSupport/ZeroPay_ModLifecycle.h/.cpp`)
@@ -45,8 +53,12 @@ Terms used in this document and in the code:
      (refused file updates, invalid lobby definition); `GI.ResetServer` then releases and returns to the lobby.
   5. `GI.ResetServer` / `ReturnToLobby` / `ReleaseTravelMods` → `ReleaseServerTravelContent` / `GetLobbyDestinationMap`
      / `ReleaseGameplayContent`.
+  6. After a successful commit, before `OnServerTravel` → `PublishServerTravel` (2026-12-28, §10.5): the server's
+     travel information and the replicated `SessionTravel`.
 * **Clients** follow `AZeroPay_GameState_r1::SessionModContent` (replicated, includes pinned versions and the lobby
-  flag) instead of the standard lobby actor, so a custom lobby with its own Blueprints works the same way.
+  flag) and `SessionTravel` (rejoin session and destination mods) instead of the standard lobby actor, so a custom
+  lobby with its own Blueprints works the same way. Mounting, travel information and the download-and-rejoin route
+  are framework functions; the lobby's `OnServerTravel` / `UpdateUIEvent` handlers are presentation only.
 
 ## 2. Selecting the lobby
 
@@ -105,9 +117,11 @@ Terms used in this document and in the code:
   "unverified": used as it is, with one explicit warning per content set.
 * **Gameplay mods:** released on return; the next match's verification installs the newer version (developer
   workflow: play → return → upload → next match uses the new version, no restart).
-* **Clients:** a lobby-content mismatch, or a gameplay mismatch during a match, disconnects the client with
-  `OutdatedClient` and a message naming the mod and both versions. Missing or outdated gameplay content while in the
-  lobby sends the client to the main menu (the existing download-and-rejoin flow).
+* **Clients:** a gameplay mismatch during a match, or a different version of the lobby the session already runs,
+  disconnects the client with `OutdatedClient` and a message naming the mod and both versions. While the server is
+  moving from a lobby to new content (published transition), missing or different destination content, including a
+  lobby being entered, sends the client to the main menu with the server's travel information (the existing
+  download-and-rejoin flow). Rules: `DecideContentRoute`, §10.5.
 
 ## 5. Contract for custom lobby mods (UGC authors)
 
@@ -118,15 +132,23 @@ and uploaded exactly like a Full Mod, for every platform. Minimum contract:
 2. The level Blueprint calls **`InitialiseZeroPayVR`** on the server, as every ZeroPay level does (session
    advertisement, `BP_ZP_ServerLogic`, lobby content advertisement).
 3. Any game mode derived from `ZeroPay_GameMode_r1` / `BP_ZP_GameMode_r1` (own rules, pawns, UI allowed).
-4. **Starting a match:** get `BP_ZP_ServerLogic` (spawned by `InitialiseZeroPayVR`), bind `OnServerTravel` (travel
-  information for clients) and `UpdateUIEvent` (progress, errors), then call
-  `ExecuteLobbyMigration(LobbySettings, ConfigOptions)`. Optional: `GI.SaveLobbySelections` before it, to get the
-  selection back after the match.
+4. **Starting a match:** get `BP_ZP_ServerLogic` (spawned by `InitialiseZeroPayVR`) and call
+  `ExecuteLobbyMigration(LobbySettings, ConfigOptions)`. That is all the networking needed: the framework verifies,
+  downloads and mounts the content, records and replicates the travel information, mounts it on clients, sends
+  clients with missing or different mods to the main menu to download and rejoin, and travels. Optional, for
+  presentation only: bind `UpdateUIEvent` (progress, errors) and `OnServerTravel` (the server is about to travel;
+  e.g. a transit message or fade, multicast to clients by the lobby). Do not mount paks, call `SetTravelInformation`
+  or open the main menu in these handlers. Optional: `GI.SaveLobbySelections` before it, to get the selection back
+  after the match.
 5. **Receiving returning players:** nothing is needed. Matches return to the selected lobby (`GetLobbyDestinationMap`)
    with the existing full map change; clients reconnect and get the lobby content from `SessionModContent`.
    `RequestLevelEnd` is ignored inside any session lobby.
 6. Must not depend on the standard lobby's Blueprints or visuals (`BP_ZP_ServerLobbyLogic`, `WBP_ServerLobbyMain`).
 7. Updating a lobby mod needs a server restart (or a new hosted session) to take effect.
+8. **InitUGCObject:** optional. When the lobby mod's (or a dependency's) definition names one, it runs on the server
+   (and listen host) at game mode initialisation of every lobby world, including each return from a match. Lobby
+   mods are not initialised inside a match, although they stay mounted. Anything clients need must replicate
+   (e.g. `GameState.RegisterGuns`).
 
 ## 6. mod.io configuration (to do on mod.io; not changed by this work)
 
@@ -335,3 +357,85 @@ activation and travel, platform files, Quest.
 
 Backups of the pre-review assets: `I:\GameDev\Backups\ZeroPayVR_CustomLobby_Review_2026-12-27\`. Blueprint
 readability standards: `Docs/ZeroPay_BlueprintReadability.md`.
+
+### 10.5 Generic travel information and mod initialisation (2026-12-28)
+
+**Server travel information.** `UZeroPay_ModLifecycleLibrary::PublishServerTravel(TravelModIDs)` is called by
+`BP_ZP_ServerLogic.AttemptServerTravelEvent` after `CommitServerTravelContent` succeeded and before
+`OnServerTravel`. It calls the game instance's `SetTravelInformation(GetCurrentSessionID_AsString, mods)` (the server
+copy that the standard lobby's `TravelEvent_SERVER` used to write) and publishes the same to
+`AZeroPay_GameState_r1::SessionTravel` (`FZeroPaySessionTravel`: sequence, active, session id, mod ids and names),
+replicated with `SessionModContent` in the same update. Every lobby gets it; nothing is copied into lobby Blueprints.
+
+**Client travel information.** `OnRep_SessionTravel` → `GI.HandleSessionTravel` (clients only; listen host and server
+skip) calls `SetTravelInformation` once per sequence. Both properties arrive in the same bunch and `SessionModContent`
+is handled first, but its main-menu route only fires 1.5 s later and then stores the published transition again right
+before `OpenLevel`, so the main menu always sees the current session and mods. Without a published transition the
+route clears the travel information instead (no stale rejoin).
+
+**Stale transitions.** `BeginContentTransition` (a new transition), `AbortContentTransition` (download/verify error) and
+`ReleaseServerTravelContent` (`ResetServer`) withdraw a published transition (`CancelSessionTravel`, sequence
+increments, inactive) and clear the server's travel information. Clients then clear theirs and cancel a pending
+main-menu route. A new world has a new `GameState` with nothing published, so the match does not re-apply the lobby's
+transition; the client keeps its travel information into the match (as before, used by `K2_OnClientMapLoaded` /
+`ReleaseTravelMods`).
+
+**Client routing (`DecideContentRoute`).** No problem → nothing. In a lobby with a published transition: missing or
+different content → main menu, download and rejoin; except a different version of the lobby the session already runs
+→ disconnect (the server keeps that version until it restarts, so a download would loop), unless the transition
+enters that lobby. Without a published transition: as before (lobby problem or any problem in a match → disconnect;
+gameplay problem in the lobby → main menu). "Not installed" lobby content during a lobby activation now routes instead
+of disconnecting.
+
+**Standard lobby.** `BP_ZP_ServerLobbyLogic` `Travel EventGraph`: `TravelEvent_SERVER` keeps only the multicast;
+`TravelEvent_MULTICAST` keeps the transit messages ("Attempting to mount mods (N in total)", then "Mods loaded,
+waiting on server..." or "Some mods are missing or out of date: going to the main menu to download them, then
+rejoining..."); `ArePaksAvailable` only chooses the message. Removed: both `SetTravelInformation` calls,
+`MountPakFiles` (the framework mounts through `HandleSessionModContent`, so there is no second mount) and
+`OpenLevel` (one main-menu route, from the framework). `OnServerTravel`, `UpdateUIEvent` and all public Blueprint
+interfaces are unchanged.
+
+**InitUGCObject lifetime.** An InitUGCObject is an actor spawned in the new world at game mode initialisation
+(`ZeroPayInitGameMode` → `GI.ExecuteMountedUGCInitObjectsEvent`, server and listen host only, before `BeginPlay`), and
+dies with that world. It registers content with the world (WaW: `RegisterGun` into the replicated
+`GameState.RegisterGuns`), so server-side initialisation is sufficient for clients; client initialisation is not
+added (the WaW comment "executed on both" predates commit 9e1aa29, which moved it to game mode initialisation).
+`ExecuteMountedUGCInitObjectsEvent` now calls `RunWorldInitObjects` first:
+* match level (`IsMatchLevel`) → the game instance's `Gameplay`-owned mods (main mods and their dependencies, shared
+  ones included);
+* the active custom lobby world (`ActiveLobbyMap`) → `ActiveLobbyModIDs` (lobby mod and dependencies), on activation
+  and on every return from a match;
+* standard lobby, main menu, anything else → nothing. Lobby-only mods are never initialised in a match.
+* Only mods whose definition names an `InitUGCObject` are spawned (no more null spawns and errors for mods without
+  one); `InitMod` receives the world's full content list; once per world (`InitialisedWorld`); failures are logged
+  with the mod id and message.
+* In the editor, when the lifecycle knows no content for the world (PIE started directly in a level), it returns
+  false and the existing travel-information path (and its PIE test data) runs unchanged.
+
+**Tests (editor; no cooked-pak travel in PIE).**
+| Test | Mode | Result |
+|---|---|---|
+| Automation `ZeroPay.ModLifecycle.TravelInformation`: GI Blueprint travel information set/replaced/cleared through `SetTravelInformation` / `ClearTravelInformation`, names kept, duplicates merged | editor | pass |
+| Automation `ZeroPay.ModLifecycle.WorldInitContent`: match = gameplay content incl. shared dependency, lobby = lobby content, other = none; InitUGCObject filter (6106253 yes, 5199871 no, unknown no) | editor | pass |
+| Automation `ZeroPay.ModLifecycle.ContentRoute`: all installed, missing/different in lobby with and without published transition, running lobby version differs, entering a lobby, inside a match | editor | pass |
+| Automation `ZeroPay.ModLifecycle.VersionIdentity` (regression) | editor | pass |
+| All installed: commit + publish [M, S] (fixture paks) → both clients receive sequence 1 and store [M, S] before anything else, claim both, no route | dedicated PIE, 2 clients | pass |
+| Failed transition after publish (`ReleaseServerTravelContent`) → withdrawn (sequence 2), clients clear their travel information, all paks released | dedicated PIE, 2 clients | pass |
+| Missing mod (a not-installed entry added to the server's `SessionModContent` after publish; repeated after the `DecideContentRoute` refactor) → "The server is moving to content you do not have…", 1.5 s later the published transition is stored again ("Travel information received") and both clients open the main menu | dedicated PIE, 2 clients | pass |
+| Listen host: publish → host travel information replaced (server path), one client receives it, host not handled as a client; withdraw clears both | listen PIE, 2 players | pass |
+| Match world (TDM test level) with fixtures: gameplay [I (InitUGCObject), S shared], lobby [L (InitUGCObject), S] → "Initialising match content: 2 mod(s), 1 with an InitUGCObject: UGC…083", I initialised, L not; second call "already ran" | dedicated PIE | pass |
+| PIE started in a match level without lifecycle content → existing editor path runs (WaW guns registered as before) | dedicated PIE | pass |
+Fixture paks `Saved/Mods/99920081–84` and temporary definitions `/Game/ZeroPayMods/UGC99920083/84` (saved for the
+test, deleted afterwards; 0 paks mounted at the end). Not testable in one editor process: version mismatches between
+client and server (shared `Saved/Mods`; covered by `ContentRoute` and `VersionIdentity`), the real download-and-rejoin
+(main menu actions are disabled in PIE), a real custom-lobby world's initialisation (covered by `WorldInitContent`),
+real session ids (PIE has no EOS session: published with an empty id). PIE note: the editor's own test data in
+`ExecuteMountedUGCInitObjectsEvent` (`IN_EDITOR_SESSION_ID`) still overwrites the travel information when a PIE world
+with a game mode loads (the main menu included); editor only.
+
+Blueprint changes (backups `I:\GameDev\Backups\ZeroPayVR_TravelFramework_2026-12-28\`):
+| Asset | Graph | Change |
+|---|---|---|
+| `BP_ZP_ServerLogic` | EventGraph, `AttemptServerTravelEvent` | `PublishServerTravel` between the success `UpdateUI` and `OnServerTravel`; the rest of the success line moved right to keep it inline |
+| `BP_ZP_ServerLobbyLogic` | `Travel EventGraph` | server `SetTravelInformation` removed; multicast: `SetTravelInformation`, `MountPakFiles`, `OpenLevel` removed, messages kept, new message on the missing-mods branch, comments updated |
+| `BP_ZP_GameInstance_r1` | `Client/Server EventGraph`, `ExecuteMountedUGCInitObjectsEvent` | `RunWorldInitObjects` + branch before the existing path (false → existing path), section moved right, comment updated |

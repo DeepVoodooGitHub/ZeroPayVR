@@ -21,6 +21,8 @@
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
 #include "Components/PanelWidget.h"
+#include "Support/ZeroPay_MiscSupportUtils.h"
+#include "Mods/ZeroPayMod_InitUGCObject.h"
 
 TArray<FString> UZeroPay_ModLifecycleLibrary::PendingRefusals;
 
@@ -191,6 +193,51 @@ namespace ZeroPayLifecycle
 		}
 	}
 
+	// 2026-12-28: the published transition of this world (GameState SessionTravel) and the server's own travel
+	// information are withdrawn when a transition starts afresh or fails, so no client or main menu acts on them
+	static void CancelPublishedTravel(UZeroPay_GameInstance_r1* GI, const TCHAR* Why)
+	{
+		UWorld* World = GI ? GI->GetWorld() : nullptr;
+		AZeroPay_GameState_r1* GS = World ? World->GetGameState<AZeroPay_GameState_r1>() : nullptr;
+		const bool bWasPublished = GS && GS->SessionTravel.bActive;
+		if (GS)
+		{
+			GS->CancelSessionTravel();
+		}
+		UZeroPay_ModLifecycleLibrary::ClearTravelInformation(GI);
+		if (bWasPublished)
+		{
+			UE_LOG(LogZeroPay, Log, TEXT("[Travel] %s: the published transition is withdrawn"), Why);
+		}
+	}
+
+	static void PublishServerTravelEntries(const UObject* WorldContextObject, const TArray<TPair<int64, FString>>& InEntries)
+	{
+		UZeroPay_GameInstance_r1* GI = UZeroPay_ModLifecycleLibrary::GetZeroPayGameInstance(WorldContextObject);
+		UWorld* World = GI ? GI->GetWorld() : nullptr;
+		if (!GI || !World)
+		{
+			return;
+		}
+		TArray<TPair<int64, FString>> Entries;
+		TArray<FString> Names;
+		for (const TPair<int64, FString>& Entry : InEntries)
+		{
+			if (Entry.Key > 0 && !Entries.ContainsByPredicate([&Entry](const TPair<int64, FString>& E) { return E.Key == Entry.Key; }))
+			{
+				Entries.Add(Entry);
+				Names.Add(FString::Printf(TEXT("UGC%lld"), Entry.Key));
+			}
+		}
+		const FString SessionID = AZeroPay_MiscSupportUtils::GetCurrentSessionID_AsString();
+		UZeroPay_ModLifecycleLibrary::SetTravelInformation(GI, SessionID, Entries);
+		if (AZeroPay_GameState_r1* GS = World->GetGameState<AZeroPay_GameState_r1>())
+		{
+			GS->PublishSessionTravel(SessionID, Entries);
+		}
+		UE_LOG(LogZeroPay, Log, TEXT("[Travel] Transition published to clients: %d mod(s) (%s)%s"), Entries.Num(), *FString::Join(Names, TEXT(", ")), SessionID.IsEmpty() ? TEXT(", no session id") : TEXT(""));
+	}
+
 	static bool CallExecuteLobbyMigration(AActor* ServerLogic, int64 LobbyModID, const FString& Name)
 	{
 		UFunction* Fn = ServerLogic ? ServerLogic->FindFunction(TEXT("ExecuteLobbyMigration")) : nullptr;
@@ -347,6 +394,211 @@ DEFINE_FUNCTION(UZeroPay_ModLifecycleLibrary::execAddUnresolvedDependencies)
 void UZeroPay_ModLifecycleLibrary::AddUnresolvedDependencies(EZeroPayDependencyCheck& Result, const TArray<int32>& TravelModInfos, TArray<int32>& DependencyModInfos)
 {
 	check(0); // CustomThunk
+}
+
+/* >>> Travel information and mod initialisation (2026-12-28) <<< */
+
+DEFINE_FUNCTION(UZeroPay_ModLifecycleLibrary::execPublishServerTravel)
+{
+	P_GET_OBJECT(UObject, WorldContextObject);
+	Stack.MostRecentProperty = nullptr;
+	Stack.StepCompiledIn<FArrayProperty>(nullptr);
+	void* ArrayAddr = Stack.MostRecentPropertyAddress;
+	FArrayProperty* ArrayProp = CastField<FArrayProperty>(Stack.MostRecentProperty);
+	P_FINISH;
+
+	P_NATIVE_BEGIN;
+	TArray<TPair<int64, FString>> Entries;
+	ZeroPayLifecycle::ReadEntries(ArrayProp, ArrayAddr, Entries);
+	ZeroPayLifecycle::PublishServerTravelEntries(WorldContextObject, Entries);
+	P_NATIVE_END;
+}
+
+void UZeroPay_ModLifecycleLibrary::PublishServerTravel(const UObject* WorldContextObject, const TArray<int32>& TravelModInfos)
+{
+	check(0); // CustomThunk
+}
+
+void UZeroPay_ModLifecycleLibrary::PublishServerTravelModIDs(const UObject* WorldContextObject, const TArray<int64>& ModIDs)
+{
+	TArray<TPair<int64, FString>> Entries;
+	for (const int64 ModID : ModIDs)
+	{
+		Entries.Emplace(ModID, FString::Printf(TEXT("UGC%lld"), ModID));
+	}
+	ZeroPayLifecycle::PublishServerTravelEntries(WorldContextObject, Entries);
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::GetTravelInformationModIDs(const UObject* WorldContextObject)
+{
+	TArray<int64> Result;
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	const FBoolProperty* Flag = GI ? FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("TravelModDownloadRequired")) : nullptr;
+	if (!Flag || !Flag->GetPropertyValue_InContainer(GI))
+	{
+		return Result;
+	}
+	TArray<TPair<int64, FString>> Entries;
+	ReadModInfoProperty(GI, TEXT("TravelModIDs"), Entries);
+	for (const TPair<int64, FString>& Entry : Entries)
+	{
+		Result.AddUnique(Entry.Key);
+	}
+	return Result;
+}
+
+bool UZeroPay_ModLifecycleLibrary::SetTravelInformation(UObject* GameInstance, const FString& SessionID, const TArray<TPair<int64, FString>>& Mods)
+{
+	UFunction* Fn = GameInstance ? GameInstance->FindFunction(TEXT("SetTravelInformation")) : nullptr;
+	if (!Fn)
+	{
+		return false;
+	}
+	uint8* Params = static_cast<uint8*>(FMemory::Malloc(FMath::Max<int32>(Fn->ParmsSize, 1), Fn->GetMinAlignment()));
+	FMemory::Memzero(Params, Fn->ParmsSize);
+	for (TFieldIterator<FProperty> It(Fn); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+	{
+		It->InitializeValue_InContainer(Params);
+	}
+	if (const FStrProperty* SessionProp = FindFProperty<FStrProperty>(Fn, TEXT("TravelServerSessionID")))
+	{
+		SessionProp->SetPropertyValue_InContainer(Params, SessionID);
+	}
+	bool bListSet = false;
+	if (const FArrayProperty* ModsProp = FindFProperty<FArrayProperty>(Fn, TEXT("TravelModIDs")))
+	{
+		bListSet = ZeroPayLifecycle::AppendEntries(ModsProp, ModsProp->ContainerPtrToValuePtr<void>(Params), Mods);
+	}
+	if (bListSet)
+	{
+		GameInstance->ProcessEvent(Fn, Params);
+	}
+	for (TFieldIterator<FProperty> It(Fn); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+	{
+		It->DestroyValue_InContainer(Params);
+	}
+	FMemory::Free(Params);
+	return bListSet;
+}
+
+bool UZeroPay_ModLifecycleLibrary::ClearTravelInformation(UObject* GameInstance)
+{
+	UFunction* Fn = GameInstance ? GameInstance->FindFunction(TEXT("ClearTravelInformation")) : nullptr;
+	if (!Fn || Fn->ParmsSize != 0)
+	{
+		return false;
+	}
+	GameInstance->ProcessEvent(Fn, nullptr);
+	return true;
+}
+
+UZeroPay_ModLifecycleLibrary::EContentRoute UZeroPay_ModLifecycleLibrary::DecideContentRoute(bool bInLobby, bool bTravelPublished, bool bEnteringLobby, int32 LobbyProblems, int32 LobbyVersionProblems, int32 GameProblems)
+{
+	if (LobbyProblems <= 0 && GameProblems <= 0)
+	{
+		return EContentRoute::None;
+	}
+	// While the server moves to new content from a lobby, missing or different content is downloaded through the main
+	// menu (rejoin with the published travel information). A different version of the lobby the session already runs
+	// is never routed: the server keeps that version until it restarts, so a download could not fix it (it would loop).
+	if (bInLobby && bTravelPublished && (LobbyVersionProblems <= 0 || bEnteringLobby))
+	{
+		return EContentRoute::MainMenuRejoin;
+	}
+	// Without a published transition: a lobby mismatch or a mismatch inside a match disconnects, missing or different
+	// gameplay content in the lobby goes through the main menu (as before)
+	if (LobbyProblems > 0 || !bInLobby)
+	{
+		return EContentRoute::Disconnect;
+	}
+	return EContentRoute::MainMenuRejoin;
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::SelectWorldContent(bool bMatchWorld, bool bActiveLobbyWorld, const TArray<int64>& GameplayOwned, const TArray<int64>& LobbyMods)
+{
+	TArray<int64> Result;
+	const TArray<int64>& Source = bMatchWorld ? GameplayOwned : (bActiveLobbyWorld ? LobbyMods : TArray<int64>());
+	for (const int64 ModID : Source)
+	{
+		if (ModID > 0)
+		{
+			Result.AddUnique(ModID);
+		}
+	}
+	Result.Sort();
+	return Result;
+}
+
+TArray<int64> UZeroPay_ModLifecycleLibrary::FilterModsWithInitObject(const TArray<int64>& ModIDs)
+{
+	TArray<int64> Result;
+	for (const int64 ModID : ModIDs)
+	{
+		const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(ModID);
+		if (Definition && !Definition->Definition.InitUGCObject.IsNull())
+		{
+			Result.AddUnique(ModID);
+		}
+	}
+	return Result;
+}
+
+bool UZeroPay_ModLifecycleLibrary::RunWorldInitObjects(const UObject* WorldContextObject)
+{
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	UWorld* World = GI ? GI->GetWorld() : nullptr;
+	if (!GI || !World)
+	{
+		return false;
+	}
+	if (GI->InitialisedWorld.Get() == World)
+	{
+		UE_LOG(LogZeroPay, Log, TEXT("[Mods] Mod initialisation objects already ran for this world; not running them again"));
+		return true;
+	}
+
+	const bool bMatchWorld = IsMatchLevel(World);
+	const bool bActiveLobbyWorld = GI->LobbyState == EZeroPayLobbyState::Active && !GI->ActiveLobbyMap.IsEmpty()
+		&& ZeroPayLifecycle::WorldPackage(World) == GI->ActiveLobbyMap;
+	const TArray<int64> GameplayOwned = UZeroPay_PakEngine::Get()->GetOwnedMods(ZeroPayLifecycle::OwnerKey(GI, EZeroPayModContentRole::Gameplay));
+	const TArray<int64> Content = SelectWorldContent(bMatchWorld, bActiveLobbyWorld, GameplayOwned, GI->ActiveLobbyModIDs);
+	if (Content.Num() == 0 && World->IsPlayInEditor())
+	{
+		return false; // editor: mods are editor content, the caller keeps its editor test path
+	}
+	GI->InitialisedWorld = World;
+
+	const TArray<int64> InitMods = FilterModsWithInitObject(Content);
+	TArray<FString> Names;
+	for (const int64 ModID : InitMods)
+	{
+		Names.Add(FString::Printf(TEXT("UGC%lld"), ModID));
+	}
+	UE_LOG(LogZeroPay, Log, TEXT("[Mods] Initialising %s content: %d mod(s), %d with an InitUGCObject%s%s"),
+		bMatchWorld ? TEXT("match") : (bActiveLobbyWorld ? TEXT("lobby") : TEXT("no")), Content.Num(), InitMods.Num(),
+		InitMods.Num() ? TEXT(": ") : TEXT(""), *FString::Join(Names, TEXT(", ")));
+
+	for (const int64 ModID : InitMods)
+	{
+		UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(ModID);
+		UClass* InitClass = Definition ? Definition->Definition.InitUGCObject.LoadSynchronous() : nullptr;
+		AZeroPayMod_InitUGCObject* InitObject = InitClass ? Cast<AZeroPayMod_InitUGCObject>(World->SpawnActor(InitClass, &FTransform::Identity)) : nullptr;
+		FString Message;
+		if (!InitObject)
+		{
+			ZeroPayLifecycle::Report(FString::Printf(TEXT("[Mods] UGC%lld: its InitUGCObject could not be spawned (not a ZeroPayMod_InitUGCObject class?)"), ModID), true);
+			continue;
+		}
+		if (InitObject->InitMod(Definition, Content, Message))
+		{
+			UE_LOG(LogZeroPay, Log, TEXT("[Mods] UGC%lld initialised"), ModID);
+		}
+		else
+		{
+			ZeroPayLifecycle::Report(FString::Printf(TEXT("[Mods] UGC%lld reported a failure in InitMod(): \"%s\""), ModID, *Message), true);
+		}
+	}
+	return true;
 }
 
 bool UZeroPay_ModLifecycleLibrary::ReadModInfoProperty(UObject* Object, FName PropertyName, TArray<TPair<int64, FString>>& OutEntries)
@@ -524,6 +776,7 @@ bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldCo
 			GI->bLobbyActivationCallPending = false;
 			GI->bContentTransitionIsLobby = true;
 			ZeroPayLifecycle::TakeTransitionBaseline(GI);
+			ZeroPayLifecycle::CancelPublishedTravel(GI, TEXT("New transition"));
 			return true; // the selected lobby's own transition
 		}
 		// The lobby's transition stopped without completing (download or verification error, reported above)
@@ -538,6 +791,7 @@ bool UZeroPay_ModLifecycleLibrary::BeginContentTransition(const UObject* WorldCo
 		return false;
 	}
 	ZeroPayLifecycle::TakeTransitionBaseline(GI);
+	ZeroPayLifecycle::CancelPublishedTravel(GI, TEXT("New transition"));
 	return true;
 }
 
@@ -732,6 +986,7 @@ void UZeroPay_ModLifecycleLibrary::ReleaseServerTravelContent(const UObject* Wor
 		}
 	}
 	ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Server transition failed"));
+	ZeroPayLifecycle::CancelPublishedTravel(GI, TEXT("Server transition failed"));
 	RefreshSessionModContent(GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr);
 }
 
@@ -751,6 +1006,7 @@ void UZeroPay_ModLifecycleLibrary::AbortContentTransition(const UObject* WorldCo
 	// The baseline stays valid: a download callback that still mounts a pak after this is released by the next
 	// BeginContentTransition
 	ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Transition stopped after an error"));
+	ZeroPayLifecycle::CancelPublishedTravel(GI, TEXT("Transition stopped after an error"));
 }
 
 void UZeroPay_ModLifecycleLibrary::ReleaseGameplayContent(const UObject* WorldContextObject)

@@ -95,6 +95,12 @@ public:
 	void HandleSessionModContent(UWorld* World, const TArray<FZeroPaySessionModContent>& Content, int64 LobbyModID);
 	// Left the session (main menu, standalone): release everything and forget the active lobby
 	void HandleSessionLeft();
+	// CLIENT (2026-12-28): store the server's transition as this client's travel information (rejoin session and
+	// destination mods), or clear it when the server cancelled the transition
+	void HandleSessionTravel(UWorld* World, const FZeroPaySessionTravel& Travel);
+
+	// SERVER (2026-12-28): the world whose mod initialisation objects have run (once per world)
+	TWeakObjectPtr<UWorld> InitialisedWorld;
 
 protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "ZeroPay|Travel", meta = (DisplayName = "On Client Map Loaded"))
@@ -109,6 +115,8 @@ private:
 
 	FDelegateHandle PostLoadMapHandle;
 	FTimerHandle ContentRouteTimer;
+	TWeakObjectPtr<UObject> AppliedTravelState;
+	int32 AppliedTravelSequence = 0;
 	FString LastReportedVersionMismatch;
 	FString LastReportedUnverified;
 };
