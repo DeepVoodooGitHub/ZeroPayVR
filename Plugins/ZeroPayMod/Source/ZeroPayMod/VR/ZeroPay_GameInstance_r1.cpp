@@ -14,6 +14,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/PackageName.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -29,6 +30,10 @@ void UZeroPay_GameInstance_r1::Init()
     InternalDebugTargetActor = nullptr;
 
     PostLoadMapHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddUObject(this, &UZeroPay_GameInstance_r1::HandlePostLoadMap);
+    if (GEngine)
+    {
+        TravelFailureHandle = GEngine->OnTravelFailure().AddUObject(this, &UZeroPay_GameInstance_r1::HandleTravelFailure);
+    }
 
     // ZeroPay (2026-12-27): a dedicated server's lobby comes from its configuration file
     if (IsRunningDedicatedServer())
@@ -44,6 +49,11 @@ void UZeroPay_GameInstance_r1::Shutdown()
 {
     FCoreUObjectDelegates::PostLoadMapWithWorld.Remove(PostLoadMapHandle);
     PostLoadMapHandle.Reset();
+    if (GEngine)
+    {
+        GEngine->OnTravelFailure().Remove(TravelFailureHandle);
+    }
+    TravelFailureHandle.Reset();
 
     // ZeroPay: this game instance no longer owns any mod content (matters in the editor, where PIE game instances
     // come and go in one process; in a packaged game the process ends anyway)
@@ -65,6 +75,27 @@ void UZeroPay_GameInstance_r1::HandlePostLoadMap(UWorld* LoadedWorld)
     if (!TransitionMap.IsNull() && LoadedWorld->GetMapName().Contains(TransitionMap.GetAssetName()))
     {
         return;
+    }
+
+    // ZeroPay (2026-12-29): a hosted session opening its selected lobby directly (HostSelectedLobby) must arrive in
+    // that level as a listen server. Another map (the engine falls back to the default map when a level cannot be
+    // opened) or a standalone world (listening failed) means it failed: say why and end in the main menu, which
+    // releases the lobby content (below, when the main menu loads)
+    if (!PendingHostedLobbyMap.IsEmpty())
+    {
+        const FString Expected = PendingHostedLobbyMap;
+        PendingHostedLobbyMap.Reset();
+        const bool bLobbyLevel = UWorld::RemovePIEPrefix(LoadedWorld->GetOutermost()->GetName()) == Expected;
+        if (!bLobbyLevel || LoadedWorld->GetNetMode() != NM_ListenServer)
+        {
+            FailPendingHostedLobby(LoadedWorld, bLobbyLevel
+                ? FString::Printf(TEXT("its level %s opened, but not as a listen server (other players could not join)."), *Expected)
+                : FString::Printf(TEXT("its level %s could not be opened."), *Expected));
+            if (bLobbyLevel || LoadedWorld->GetNetMode() != NM_Standalone)
+            {
+                return; // FailPendingHostedLobby opens the main menu
+            }
+        }
     }
 
     // ZeroPay (2026-12-27): back in a standalone world (main menu) = the session was left: release its content
@@ -351,6 +382,41 @@ void UZeroPay_GameInstance_r1::HandleSessionTravel(UWorld* World, const FZeroPay
         UZeroPay_ModLifecycleLibrary::ClearTravelInformation(this);
         UE_LOG(LogZeroPay, Log, TEXT("[Travel] The server cancelled the transition: travel information cleared"));
     }
+}
+
+void UZeroPay_GameInstance_r1::FailPendingHostedLobby(UWorld* World, const FString& Reason)
+{
+    PendingHostedLobbyMap.Reset();
+    LastLobbyError = Reason;
+    // Stored by the in-game log until the main menu's log registers, so it is shown there
+    const FString Message = FString::Printf(TEXT("[Lobby] The selected lobby mod UGC%lld could not be hosted: %s You are back in the main menu: choose another lobby, or the standard lobby, and host again."),
+        SelectedLobbyModID, *Reason);
+    UE_LOG(LogZeroPay, Error, TEXT("%s"), *Message);
+    UZeroPay_InternalDebugFunctionLibrary::PrintInternalString(nullptr, nullptr, Message, FDebugConsoleLevel::Error);
+
+    const FString MainMenu = UGameMapsSettings::GetGameDefaultMap();
+    const bool bInMainMenu = World && World->GetNetMode() == NM_Standalone
+        && FPackageName::ObjectPathToPackageName(MainMenu) == UWorld::RemovePIEPrefix(World->GetOutermost()->GetName());
+    if (bInMainMenu)
+    {
+        HandleSessionLeft(); // releases the lobby content and resets the lobby state; the selection is kept
+    }
+    else if (World)
+    {
+        UGameplayStatics::OpenLevel(World, FName(*FPackageName::ObjectPathToPackageName(MainMenu)), true);
+    }
+}
+
+void UZeroPay_GameInstance_r1::HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString)
+{
+    // Only a pending direct host of this game instance (the level never loaded, so HandlePostLoadMap cannot report it)
+    if (PendingHostedLobbyMap.IsEmpty() || (World && World->GetGameInstance() != this))
+    {
+        return;
+    }
+    const FString Expected = PendingHostedLobbyMap;
+    FailPendingHostedLobby(World, FString::Printf(TEXT("its level %s could not be opened (%s: %s)."),
+        *Expected, ETravelFailure::ToString(FailureType), *ErrorString));
 }
 
 void UZeroPay_GameInstance_r1::HandleSessionLeft()

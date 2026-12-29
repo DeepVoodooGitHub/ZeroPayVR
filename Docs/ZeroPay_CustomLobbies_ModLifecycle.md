@@ -67,11 +67,19 @@ Terms used in this document and in the code:
   A future rotation can switch configuration files between server runs; no scheduler exists (deliberately).
 * **Listen host:** the lobby choice in the main menu "Start game" panel (`WBP_MM_StartGame`, created at run time by
   `CreateHostedLobbyChoice`: standard lobby plus every installed mod tagged `Lobby`; hidden when there are none).
-  It is applied when the hosted session's standard lobby starts.
-* **Activation:** the server always starts in the standard lobby. `InitialiseZeroPayVR` →
+  The choice rebuilds its list when `BPO_ModioEngine.Client_ModListChange` fires (after subscriptions, update
+  validation and unsubscribes) and the installed lobby mods differ, so a lobby mod subscribed in the Workshop
+  appears without a restart (2026-12-29; it polls every 3 s only if that event cannot be found).
+* **Listen host, direct (2026-12-29):** "Host Game" calls `HostSelectedLobby`; it never opens the standard lobby
+  first. See §11 for the full sequence, failure handling and review. With the standard lobby selected it returns
+  false and the panel opens the Office lobby as before.
+* **Activation (dedicated server):** the server always starts in the standard lobby. `InitialiseZeroPayVR` →
   `HandleServerLevelInitialised` calls `ExecuteLobbyMigration` once for the selection (1 s later). On success the
   server travels to the lobby mod's `persistentlevel`, which becomes the session's lobby.
-* **Failure:** any error (download, verification, missing/invalid definition, not tagged `Lobby`, no level, refused
+  `BPO_ModioEngine.GetModWithMap` accepts a Lobby-only mod as the level to travel to only during this activation
+  (`IsLobbyActivationInProgress`); matches still need FullMod or Level. Until 2026-12-29 it refused Lobby
+  entirely, so every activation failed with "No choosen mod has any actual level to launch".
+* **Failure (dedicated server):** any error (download, verification, missing/invalid definition, not tagged `Lobby`, no level, refused
   update) logs `[Lobby] The selected lobby mod UGC<id> could not be used: <reason> The standard ZeroPay lobby is used
   instead…`, marks the lobby `Failed` and leaves (or returns) the server in the standard lobby. It is not retried
   until the server restarts or a new hosted session starts: no retry, no travel loop. A preparation that never reports
@@ -178,7 +186,8 @@ Blueprints (backups: `I:\GameDev\Backups\ZeroPayVR_CustomLobby_2026-12-27\Conten
 | `BPO_ModioEngine` | `AddModToDownload`: `RequestModFileReplacement` guard |
 | `BP_ZP_ServerLogic` | `ExecuteLobbyMigration` guard, transitive dependencies + commit in `AttemptServerTravelEvent`, `UpdateUI` error → abort |
 | `BP_ZP_GameInstance_r1` | `ResetServer` (ownership release, lobby destination), `ReleaseTravelMods`, `ReturnToLobby`, `K2_OnClientMapLoaded` (`IsMatchLevel`) |
-| `WBP_MM_StartGame` | Construct → `CreateHostedLobbyChoice` |
+| `WBP_MM_StartGame` | Construct → `CreateHostedLobbyChoice`; Host Game → `HostSelectedLobby`, Office lobby only when it returns false (2026-12-29) |
+| `BPO_ModioEngine` (2026-12-29) | `GetModWithMap`: the Lobby category counts as a level only while `IsLobbyActivationInProgress` |
 | `WBP_ServerLobbyMain` | `RestoreHostPanels` (new), call from `UpdateUIFromServerSettings`; restored option values in `PopulateModConfigSettings`; no sync while restoring; `bHostEditedPanels` |
 | `WBP_WorkshopToolbar` | Construct → "Lobby" type filter option |
 
@@ -216,7 +225,7 @@ activation and travel, platform files, Quest.
 * Developer workflow: play → return → upload new gameplay version → next match uses it without restart; check
   `[Pak] … released (unmount ok)` before the next match and no "already mounted".
 * Version mismatch: client with an older lobby / gameplay version → disconnected with the message.
-* Listen host (Windows) with a lobby mod chosen in the main menu.
+* Listen host (Windows), direct hosting of a custom lobby: see the packaged test list in §11.
 * Packaged startup with a lobby mod whose mod.io lookup fails: lobby still listed (state kept).
 * Deferred, not implemented: fetching an older pinned file by `file_id` for clients (mismatches are reported
   instead); lobby rotation scheduler; styled hosted-lobby control in the designer; configurable lobby-specific
@@ -439,3 +448,88 @@ Blueprint changes (backups `I:\GameDev\Backups\ZeroPayVR_TravelFramework_2026-12
 | `BP_ZP_ServerLogic` | EventGraph, `AttemptServerTravelEvent` | `PublishServerTravel` between the success `UpdateUI` and `OnServerTravel`; the rest of the success line moved right to keep it inline |
 | `BP_ZP_ServerLobbyLogic` | `Travel EventGraph` | server `SetTravelInformation` removed; multicast: `SetTravelInformation`, `MountPakFiles`, `OpenLevel` removed, messages kept, new message on the missing-mods branch, comments updated |
 | `BP_ZP_GameInstance_r1` | `Client/Server EventGraph`, `ExecuteMountedUGCInitObjectsEvent` | `RunWorldInitObjects` + branch before the existing path (false → existing path), section moved right, comment updated |
+
+## 11. Direct hosting of a custom lobby (2026-12-29)
+
+First packaged listen-host test (Windows): the host opened the Office lobby, `ExecuteLobbyMigration` verified and
+mounted UGC6631700, then `GetModWithMap` refused it ("No choosen mod has any actual level to launch") because it
+only accepted FullMod and Level. The lobby fell back to the Office lobby. The user asked for hosting to go straight to
+the custom lobby and, on any failure, to end in the main menu with the reason in the in-game log.
+
+**Sequence (`UZeroPay_ModLifecycleLibrary::HostSelectedLobby`, main menu, standalone):**
+1. Standard lobby selected → returns false; `WBP_MM_StartGame` opens the Office lobby with `?listen` (unchanged).
+2. A new hosted session starts clean: the game instance's travel information is cleared (`ClearTravelInformation`)
+   and so is `GI.ModIDs` (the session's advertised mod list), lobby state `Activating`.
+3. The lobby must be an installed lobby mod (`IsLobbyMod`). It and its whole dependency tree are mounted from the
+   installed copies: `GetUnresolvedDependencies` (the same resolver the server transitions use) is repeated after
+   each mount until nothing is missing. Nothing is downloaded: a missing dependency is a failure.
+4. `ActivateSelectedLobby`, shared with the lobby migration's `CommitServerTravelContent`: definition checks (Lobby
+   category, persistent level), `SelectedLobby` claims (pinning the installed versions), lobby `Active`,
+   `SessionLobbyModID`, `ActiveLobbyModIDs`, `ActiveLobbyMap`, version log. The level package must exist.
+5. Installed names go to `GI.LobbyModNames`; `GI.PendingHostedLobbyMap` is set and the level opens with `?listen`.
+
+**What then runs as before (no duplicated lifecycle logic):** the lobby level calls `InitialiseZeroPayVR` (author
+contract §5 item 2) → `AdvertiseLobbyContent` puts the lobby and its dependencies in `GI.ModIDs` → `BP_ZP_ServerLogic`
+creates the EOS session with them (`MID_n` / `MSN_n`), exactly as the Office lobby does after `?listen`.
+`HandleServerLevelInitialised` does nothing (the lobby is already `Active`). `GameState` publishes
+`SessionModContent` from the `SelectedLobby` claims. Remote clients follow the existing join path: the server
+browser's mod list makes them download missing mods before joining (the same path as joining any session with mods),
+then `SessionModContent` makes them compare versions, mount and claim the lobby content, or go to the main menu with
+the reason when their version differs. Matches start with `ExecuteLobbyMigration` from the lobby and return to
+`GetLobbyDestinationMap` = the custom lobby; `ReturnToLobby` releases the gameplay claims and clears `GI.ModIDs`, the
+`SelectedLobby` claims keep the lobby and its dependencies mounted, and `AdvertiseLobbyContent` re-advertises them.
+Leaving the session (main menu) releases everything (`HandleSessionLeft`).
+
+**Failures (all end in the main menu, hosting can be retried at once):**
+* Before the level opens (not a lobby mod, a file or dependency not installed, invalid definition, claim refused,
+  level missing): nothing is opened. The `SelectedLobby` claims are released, paks mounted by this attempt are
+  unmounted when unused, `GI.ModIDs` is cleared again, the lobby state returns to `Standard` (selection kept),
+  `GI.LastLobbyError` holds the reason, and `[Lobby] The selected lobby mod UGC<id> could not be hosted: <reason>…`
+  goes to the in-game log (`PrintInternalString`, error) and `LogZeroPay`. No online session exists yet.
+* The level does not open (`GEngine.OnTravelFailure`, or another map loads instead) or opens without a listen server
+  (listening failed): `GI.FailPendingHostedLobby` logs the same kind of message and opens the main menu (or, if
+  already there, calls `HandleSessionLeft`). No `BP_ZP_ServerLogic` ran as a listen server, so no session was created.
+* The in-game log keeps messages printed while no log window exists (`InternalStoredLogEntries`, up to 256) and
+  replays them when the main menu's log registers, so the reason is visible after the return.
+
+**Lobby choice refresh:** bound to `Client_ModListChange` (see §2). There is no C++ mod-installation event; the
+Blueprint dispatcher is found by name on the game instance's `BPO_ModioEngine`.
+
+**Lobby-only mods as match maps:** `GetModWithMap` accepts the Lobby category only while
+`IsLobbyActivationInProgress` (server preparing its selected lobby). The match picker lists only GameMode and
+FullMod mods in any case; a Lobby-only mod added as a workshop asset is never taken as the match level.
+
+**Dedicated servers:** unchanged (start in the standard lobby, `ExecuteLobbyMigration`, fall back to the standard
+lobby on failure); they benefit from the `GetModWithMap` fix.
+
+**Known limits:** the direct host uses its installed lobby version without asking mod.io for an update (the
+Workshop's validation updates installed mods); clients with another version are told so and sent to the main menu,
+as with any version mismatch. A custom lobby level that never calls `InitialiseZeroPayVR` leaves the host in a lobby
+without an online session (the game mode's warning appears; `RequestLevelEnd` is ignored in lobbies) — an author
+contract violation, not detected by `HostSelectedLobby`.
+
+**Blueprints (backups `I:\GameDev\Backups\ZeroPayVR_DirectHostLobby_2026-12-29\`):**
+| Asset | Graph | Change |
+|---|---|---|
+| `WBP_MM_StartGame` | EventGraph | Host Game: `HostSelectedLobby` → Branch, False → existing Office `OpenLevel`; comment box |
+| `BPO_ModioEngine` | `GetModWithMap` | third category check: `Lobby` AND `IsLobbyActivationInProgress(self)`, ORed with FullMod/Level; node note |
+
+**Status:** editor and Linux server targets build; both Blueprints compile and were checked visually. Not run in PIE
+(a real cooked lobby pak cannot be used there) and not packaged.
+
+**Packaged tests (to do, Windows listen host + Windows client; then Quest):**
+1. Subscribe to a lobby mod with the Start Game panel open: it appears in the lobby choice without a restart;
+   unsubscribe: it disappears (falls back to the standard lobby if it was selected).
+2. Host with the custom lobby selected: straight into its level (no Office lobby), `[Lobby] Hosting the selected
+   lobby mod … directly` and `… is active …; pinned to …` in the log, session visible in the server browser with the
+   lobby's mods.
+3. A client without the lobby installed joins: downloads it, joins, mounts and claims it; a client with it joins
+   directly.
+4. Start a match from the custom lobby and finish it: host and clients return to the custom lobby, gameplay paks
+   released (`[Pak] … released`), lobby paks stay; a late joiner gets the lobby content.
+5. Failure: select a lobby mod whose dependency is uninstalled (or remove its pak): stay in the main menu with the
+   message in the in-game log; then host the standard lobby, and the custom lobby again after reinstalling, without
+   restarting.
+6. Leave the custom lobby to the main menu and host again (same lobby, then the standard lobby).
+7. Dedicated server with `"LobbyModID"` of the lobby mod: migration now succeeds (regression of the old failure).
+

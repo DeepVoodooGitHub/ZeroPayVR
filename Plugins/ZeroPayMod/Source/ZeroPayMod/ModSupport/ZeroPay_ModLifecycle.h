@@ -169,7 +169,7 @@ public:
 	/* >>> Lobby selection <<< */
 
 	// Selects the lobby for the next hosted session (0 = standard). A saved choice: nothing is downloaded or mounted
-	// until the session starts in the standard lobby. Ignored while a selected lobby is active.
+	// until the session starts (HostSelectedLobby for hosted sessions). Ignored while a selected lobby is active.
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
 	static bool SelectLobby(const UObject* WorldContextObject, int64 LobbyModID, const FString& Source, FString& OutMessage);
 
@@ -199,6 +199,21 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle")
 	static UComboBoxString* CreateHostedLobbyChoice(UUserWidget* Menu, FVector2D Position, FVector2D Size);
+
+	// Main menu "Host Game" (2026-12-29): opens the selected lobby mod directly as the listen server's lobby, without
+	// the standard lobby first. Mounts the installed lobby and its transitive dependencies (GetUnresolvedDependencies;
+	// nothing is downloaded), activates it like a lobby migration's commit (ActivateSelectedLobby: definition checks,
+	// SelectedLobby claims, pinned versions, ActiveLobbyMap), then opens its persistent level with ?listen. Returns
+	// false only when the standard lobby is selected (the caller opens it). On any failure nothing is opened: the
+	// player stays in (or returns to) the main menu, everything it mounted or claimed is released, and the reason goes
+	// to the in-game log and GI.LastLobbyError. Hosting can be retried at once.
+	UFUNCTION(BlueprintCallable, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool HostSelectedLobby(const UObject* WorldContextObject);
+
+	// True while the server prepares its selected lobby (ExecuteLobbyMigration .. commit). BPO_ModioEngine.GetModWithMap
+	// accepts a Lobby-only mod as the level to travel to only then, never as a match level (2026-12-29).
+	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle", meta = (WorldContext = "WorldContextObject"))
+	static bool IsLobbyActivationInProgress(const UObject* WorldContextObject);
 
 	// True if the mod is a lobby mod (installed copy tagged "Lobby", or mounted definition with the Lobby category)
 	UFUNCTION(BlueprintPure, Category = "ZeroPay|Mod Lifecycle")
@@ -230,6 +245,11 @@ public:
 
 private:
 	static TArray<FString> PendingRefusals;
+
+	// Shared by the lobby migration's commit and HostSelectedLobby: checks the lobby's definition (Lobby category,
+	// persistent level), claims IDs for the SelectedLobby role (pinning their versions) and makes the lobby Active.
+	// GI->LobbyState must be Activating. False with the reason; the caller cleans up (the claims are not released here).
+	static bool ActivateSelectedLobby(const UObject* WorldContextObject, UZeroPay_GameInstance_r1* GI, const TArray<int64>& IDs, FString& OutReason);
 };
 
 // The hosted-session lobby choice (see UZeroPay_ModLifecycleLibrary::CreateHostedLobbyChoice)
@@ -241,10 +261,21 @@ class ZEROPAYMOD_API UZeroPayHostedLobbyChoice : public UComboBoxString
 public:
 	void Populate();
 
+	// 2026-12-29: mods installed, updated or removed while the menu is open (Workshop) appear without a restart. Bound
+	// to BPO_ModioEngine.Client_ModListChange (broadcast after subscriptions, validations and unsubscribes); the list
+	// is rebuilt only when the installed lobby mods differ. Polls every 3 s only if that event cannot be found.
+	void StartWatchingInstalledLobbies();
+
 	UPROPERTY()
 	TArray<int64> LobbyModIDs;
 
 private:
 	UFUNCTION()
 	void HandleLobbySelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
+
+	UFUNCTION()
+	void RefreshIfInstalledLobbiesChanged();
+
+	TArray<FString> ShownLobbyNames;
+	FTimerHandle WatchTimer;
 };

@@ -82,6 +82,8 @@ public:
 	bool bContentTransitionBaselineValid = false;
 
 	bool bLobbyActivationAttempted = false;
+	// 2026-12-29: the lobby level a hosted session is opening directly (HostSelectedLobby); checked when the next map loads
+	FString PendingHostedLobbyMap;
 	bool bLobbyActivationCallPending = false;
 	double LobbyActivationStartSeconds = 0.0;
 	TMap<int64, FString> LobbyModNames;
@@ -112,8 +114,12 @@ protected:
 private:
 	void HandlePostLoadMap(UWorld* LoadedWorld);
 	void ReadServerLobbyConfiguration();
+	// 2026-12-29: a directly hosted lobby (HostSelectedLobby) whose level did not open as a listen server
+	void FailPendingHostedLobby(UWorld* World, const FString& Reason);
+	void HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString);
 
 	FDelegateHandle PostLoadMapHandle;
+	FDelegateHandle TravelFailureHandle;
 	FTimerHandle ContentRouteTimer;
 	TWeakObjectPtr<UObject> AppliedTravelState;
 	int32 AppliedTravelSequence = 0;

@@ -23,6 +23,7 @@
 #include "Components/PanelWidget.h"
 #include "Support/ZeroPay_MiscSupportUtils.h"
 #include "Mods/ZeroPayMod_InitUGCObject.h"
+#include "Kismet/GameplayStatics.h"
 
 TArray<FString> UZeroPay_ModLifecycleLibrary::PendingRefusals;
 
@@ -100,6 +101,15 @@ namespace ZeroPayLifecycle
 			Existing.Add(Entry);
 		}
 		return true;
+	}
+
+	static void ClearModInfoProperty(UObject* Object, FName PropertyName)
+	{
+		const FArrayProperty* ArrayProp = Object ? FindFProperty<FArrayProperty>(Object->GetClass(), PropertyName) : nullptr;
+		if (ArrayProp)
+		{
+			FScriptArrayHelper(ArrayProp, ArrayProp->ContainerPtrToValuePtr<void>(Object)).EmptyValues();
+		}
 	}
 
 	static int64 ModIDFromPackage(const FString& PackageName)
@@ -902,48 +912,12 @@ bool UZeroPay_ModLifecycleLibrary::CommitServerTravelContent(const UObject* Worl
 
 	if (bLobby)
 	{
-		const int64 LobbyID = GI->SelectedLobbyModID;
-		const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(LobbyID);
-		if (!Definition)
-		{
-			OutReason = FString::Printf(TEXT("UGC%lld has no ZeroPayDefinition."), LobbyID);
-		}
-		else if (!AZeroPay_UGCSupportUtils::HasTagCategory(Definition->Definition.ModCategoryFlags, EUGCTagCategory::Lobby))
-		{
-			OutReason = FString::Printf(TEXT("UGC%lld is not a lobby mod (its ZeroPayDefinition does not include the Lobby category)."), LobbyID);
-		}
-		else if (Definition->Definition.persistentlevel.IsNull())
-		{
-			OutReason = FString::Printf(TEXT("UGC%lld has no persistent level."), LobbyID);
-		}
-		else
-		{
-			FString ClaimError;
-			if (!ClaimModContent(WorldContextObject, IDs, EZeroPayModContentRole::SelectedLobby, ClaimError))
-			{
-				OutReason = FString::Printf(TEXT("its content could not be mounted (%s)."), *ClaimError);
-			}
-		}
-		if (!OutReason.IsEmpty())
+		if (!ActivateSelectedLobby(WorldContextObject, GI, IDs, OutReason))
 		{
 			ZeroPayLifecycle::MarkLobbyFailed(GI, OutReason); // also releases the lobby claims made above
 			ZeroPayLifecycle::ReleaseTransitionLeftovers(GI, TEXT("Selected lobby refused"));
 			return false;
 		}
-
-		GI->LobbyState = EZeroPayLobbyState::Active;
-		GI->SessionLobbyModID = LobbyID;
-		GI->ActiveLobbyModIDs = IDs;
-		GI->ActiveLobbyMap = Definition->Definition.persistentlevel.ToSoftObjectPath().GetLongPackageName();
-		GI->LastLobbyError.Reset();
-
-		TArray<FString> Versions;
-		for (const int64 ModID : IDs)
-		{
-			Versions.Add(FString::Printf(TEXT("UGC%lld '%s'"), ModID, *GetInstalledVersion(ModID)));
-		}
-		ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] Selected lobby mod UGC%lld is active (%s); its content is pinned to: %s"),
-			LobbyID, *GI->ActiveLobbyMap, *FString::Join(Versions, TEXT(", "))), false);
 	}
 	else
 	{
@@ -1229,7 +1203,175 @@ UComboBoxString* UZeroPay_ModLifecycleLibrary::CreateHostedLobbyChoice(UUserWidg
 		CanvasSlot->SetSize(Size);
 	}
 	Choice->Populate();
+	Choice->StartWatchingInstalledLobbies();
 	return Choice;
+}
+
+bool UZeroPay_ModLifecycleLibrary::HostSelectedLobby(const UObject* WorldContextObject)
+{
+	UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	if (!GI || !World || GI->SelectedLobbyModID <= 0)
+	{
+		return false; // the standard lobby: the caller opens it
+	}
+
+	const int64 LobbyID = GI->SelectedLobbyModID;
+	UZeroPay_PakEngine* Pak = UZeroPay_PakEngine::Get();
+	TArray<int64> MountedHere;
+
+	// A new hosted session: nothing of an earlier session or join attempt is advertised or acted on
+	ClearTravelInformation(GI);
+	ZeroPayLifecycle::ClearModInfoProperty(GI, ZeroPayLifecycle::GameInstanceModIDsProperty);
+	GI->LobbyState = EZeroPayLobbyState::Activating;
+	GI->bLobbyActivationAttempted = true;
+	GI->LobbyModNames.Reset();
+
+	// Nothing is opened on failure: what this call mounted or claimed is released, the lobby state is back to its
+	// main menu values (the selection is kept), so hosting can be tried again at once
+	auto Fail = [GI, Pak, LobbyID, &MountedHere](const FString& Reason)
+	{
+		Pak->ReleaseOwner(ZeroPayLifecycle::OwnerKey(GI, EZeroPayModContentRole::SelectedLobby));
+		for (const int64 ModID : MountedHere)
+		{
+			if (!Pak->IsModOwned(ModID))
+			{
+				Pak->UnmountPak(UZeroPay_PakEngineLibrary::GetPakPath(ModID, UZeroPay_ModEngine::GetPlatform()));
+			}
+		}
+		ZeroPayLifecycle::ClearModInfoProperty(GI, ZeroPayLifecycle::GameInstanceModIDsProperty);
+		GI->LobbyState = EZeroPayLobbyState::Standard;
+		GI->bLobbyActivationAttempted = false;
+		GI->SessionLobbyModID = 0;
+		GI->ActiveLobbyModIDs.Reset();
+		GI->ActiveLobbyMap.Reset();
+		GI->PendingHostedLobbyMap.Reset();
+		GI->LastLobbyError = Reason;
+		ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] The selected lobby mod UGC%lld could not be hosted: %s You are still in the main menu: choose another lobby, or the standard lobby, and host again."),
+			LobbyID, *Reason), true);
+		return true;
+	};
+	auto MountInstalled = [Pak, &MountedHere](int64 ModID, FString& OutError)
+	{
+		if (Pak->IsModMounted(ModID))
+		{
+			return true;
+		}
+		if (!Pak->MountModContent(ModID, OutError))
+		{
+			return false;
+		}
+		MountedHere.Add(ModID);
+		return true;
+	};
+
+	if (!IsLobbyMod(LobbyID))
+	{
+		return Fail(TEXT("it is not installed as a lobby mod (only installed mods tagged Lobby can be hosted)."));
+	}
+
+	// The lobby and its whole dependency tree, resolved like a migration's (GetUnresolvedDependencies reads the
+	// definitions of mounted mods only, so each newly mounted level of the tree is resolved in the next pass). All of
+	// it must be installed: nothing is downloaded here.
+	TArray<int64> IDs = { LobbyID };
+	FString MountError;
+	if (!MountInstalled(LobbyID, MountError))
+	{
+		return Fail(FString::Printf(TEXT("its files could not be mounted (%s)."), *MountError));
+	}
+	for (TArray<int64> Missing = GetUnresolvedDependencies(IDs, {}); Missing.Num() > 0; Missing = GetUnresolvedDependencies(IDs, {}))
+	{
+		for (const int64 DepID : Missing)
+		{
+			if (!MountInstalled(DepID, MountError))
+			{
+				return Fail(FString::Printf(TEXT("its dependency UGC%lld is not installed (%s). Install it from the Workshop first."), DepID, *MountError));
+			}
+			IDs.AddUnique(DepID);
+		}
+	}
+
+	FString Reason;
+	if (!ActivateSelectedLobby(WorldContextObject, GI, IDs, Reason))
+	{
+		return Fail(Reason);
+	}
+	if (!FPackageName::DoesPackageExist(GI->ActiveLobbyMap))
+	{
+		return Fail(FString::Printf(TEXT("its persistent level %s is not in the mod's files."), *GI->ActiveLobbyMap));
+	}
+
+	// Names for the session's mod list (AdvertiseLobbyContent; clients download by ID, the name is only shown)
+	for (const int64 ModID : IDs)
+	{
+		FString Name, Summary, Author;
+		int64 FileID = 0, Updated = 0, Size = 0, Ratings = 0, Category = 0;
+		TArray<FString> Metadata;
+		if (UZeroPay_ModEngine::ReadModStateFile(ModID, Name, FileID, Updated, Size, Summary, Author, Ratings, Category, Metadata) && !Name.IsEmpty())
+		{
+			GI->LobbyModNames.Add(ModID, Name);
+		}
+	}
+
+	// HandlePostLoadMap / HandleTravelFailure check that this level, and a listen server, is what actually opens
+	GI->PendingHostedLobbyMap = GI->ActiveLobbyMap;
+	ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] Hosting the selected lobby mod UGC%lld directly (%s)"), LobbyID, *GI->ActiveLobbyMap), false);
+	UGameplayStatics::OpenLevel(World, FName(*GI->ActiveLobbyMap), true, TEXT("listen"));
+	return true;
+}
+
+bool UZeroPay_ModLifecycleLibrary::IsLobbyActivationInProgress(const UObject* WorldContextObject)
+{
+	// BPO_ModioEngine is a plain object created by the game instance: use its outer chain if it has no world
+	const UZeroPay_GameInstance_r1* GI = GetZeroPayGameInstance(WorldContextObject);
+	for (const UObject* Outer = WorldContextObject; !GI && Outer; Outer = Outer->GetOuter())
+	{
+		GI = Cast<UZeroPay_GameInstance_r1>(Outer);
+	}
+	return GI && GI->bContentTransitionIsLobby && GI->LobbyState == EZeroPayLobbyState::Activating;
+}
+
+bool UZeroPay_ModLifecycleLibrary::ActivateSelectedLobby(const UObject* WorldContextObject, UZeroPay_GameInstance_r1* GI, const TArray<int64>& IDs, FString& OutReason)
+{
+	OutReason.Reset();
+	const int64 LobbyID = GI->SelectedLobbyModID;
+	const UZeroPayMod_DefinitionDataAsset* Definition = LoadModDefinition(LobbyID);
+	if (!Definition)
+	{
+		OutReason = FString::Printf(TEXT("UGC%lld has no ZeroPayDefinition."), LobbyID);
+		return false;
+	}
+	if (!AZeroPay_UGCSupportUtils::HasTagCategory(Definition->Definition.ModCategoryFlags, EUGCTagCategory::Lobby))
+	{
+		OutReason = FString::Printf(TEXT("UGC%lld is not a lobby mod (its ZeroPayDefinition does not include the Lobby category)."), LobbyID);
+		return false;
+	}
+	if (Definition->Definition.persistentlevel.IsNull())
+	{
+		OutReason = FString::Printf(TEXT("UGC%lld has no persistent level."), LobbyID);
+		return false;
+	}
+	FString ClaimError;
+	if (!ClaimModContent(WorldContextObject, IDs, EZeroPayModContentRole::SelectedLobby, ClaimError))
+	{
+		OutReason = FString::Printf(TEXT("its content could not be mounted (%s)."), *ClaimError);
+		return false;
+	}
+
+	GI->LobbyState = EZeroPayLobbyState::Active;
+	GI->SessionLobbyModID = LobbyID;
+	GI->ActiveLobbyModIDs = IDs;
+	GI->ActiveLobbyMap = Definition->Definition.persistentlevel.ToSoftObjectPath().GetLongPackageName();
+	GI->LastLobbyError.Reset();
+
+	TArray<FString> Versions;
+	for (const int64 ModID : IDs)
+	{
+		Versions.Add(FString::Printf(TEXT("UGC%lld '%s'"), ModID, *GetInstalledVersion(ModID)));
+	}
+	ZeroPayLifecycle::Report(FString::Printf(TEXT("[Lobby] Selected lobby mod UGC%lld is active (%s); its content is pinned to: %s"),
+		LobbyID, *GI->ActiveLobbyMap, *FString::Join(Versions, TEXT(", "))), false);
+	return true;
 }
 
 void UZeroPayHostedLobbyChoice::Populate()
@@ -1240,6 +1382,7 @@ void UZeroPayHostedLobbyChoice::Populate()
 
 	TArray<FString> Names;
 	const TArray<int64> IDs = UZeroPay_ModLifecycleLibrary::GetInstalledLobbyMods(Names);
+	ShownLobbyNames = Names;
 	AddOption(TEXT("Lobby: Standard ZeroPay lobby"));
 	LobbyModIDs.Add(0);
 	for (int32 Index = 0; Index < IDs.Num(); ++Index)
@@ -1259,6 +1402,50 @@ void UZeroPayHostedLobbyChoice::Populate()
 	}
 	SetVisibility(IDs.Num() > 0 ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
 	OnSelectionChanged.AddDynamic(this, &UZeroPayHostedLobbyChoice::HandleLobbySelectionChanged);
+}
+
+void UZeroPayHostedLobbyChoice::StartWatchingInstalledLobbies()
+{
+	// The installed-mods event of the game instance's mod engine (a Blueprint dispatcher, found by name)
+	UZeroPay_GameInstance_r1* GI = UZeroPay_ModLifecycleLibrary::GetZeroPayGameInstance(this);
+	const FObjectProperty* EngineProp = GI ? FindFProperty<FObjectProperty>(GI->GetClass(), TEXT("BPO_ModioEngine")) : nullptr;
+	UObject* ModEngine = EngineProp ? EngineProp->GetObjectPropertyValue_InContainer(GI) : nullptr;
+	const FMulticastDelegateProperty* ListChanged = ModEngine ? FindFProperty<FMulticastDelegateProperty>(ModEngine->GetClass(), TEXT("Client_ModListChange")) : nullptr;
+	if (ListChanged && ListChanged->SignatureFunction && ListChanged->SignatureFunction->NumParms == 0)
+	{
+		FScriptDelegate Delegate;
+		Delegate.BindUFunction(this, GET_FUNCTION_NAME_CHECKED(UZeroPayHostedLobbyChoice, RefreshIfInstalledLobbiesChanged));
+		ListChanged->AddDelegate(MoveTemp(Delegate), ModEngine);
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	if (!World || WatchTimer.IsValid())
+	{
+		return;
+	}
+	UE_LOG(LogZeroPay, Warning, TEXT("[Lobby] BPO_ModioEngine.Client_ModListChange not found: the hosted lobby choice checks the installed lobby mods every 3 s instead"));
+	TWeakObjectPtr<UZeroPayHostedLobbyChoice> WeakThis(this);
+	World->GetTimerManager().SetTimer(WatchTimer, FTimerDelegate::CreateLambda([WeakThis]()
+	{
+		if (UZeroPayHostedLobbyChoice* Choice = WeakThis.Get())
+		{
+			Choice->RefreshIfInstalledLobbiesChanged();
+		}
+	}), 3.0f, true);
+}
+
+void UZeroPayHostedLobbyChoice::RefreshIfInstalledLobbiesChanged()
+{
+	TArray<FString> Names;
+	const TArray<int64> IDs = UZeroPay_ModLifecycleLibrary::GetInstalledLobbyMods(Names);
+	TArray<int64> ShownIDs = LobbyModIDs;
+	ShownIDs.Remove(0);
+	if (IDs != ShownIDs || Names != ShownLobbyNames)
+	{
+		UE_LOG(LogZeroPay, Log, TEXT("[Lobby] Installed lobby mods changed (%d now): the hosted lobby choice is updated"), IDs.Num());
+		Populate();
+	}
 }
 
 void UZeroPayHostedLobbyChoice::HandleLobbySelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
