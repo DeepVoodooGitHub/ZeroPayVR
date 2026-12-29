@@ -1234,7 +1234,7 @@ UComboBoxString* UZeroPay_ModLifecycleLibrary::CreateHostedLobbyChoice(UUserWidg
 
 void UZeroPayHostedLobbyChoice::Populate()
 {
-	OnSelectionChanged.RemoveDynamic(this, &UZeroPayHostedLobbyChoice::HandleSelectionChanged);
+	OnSelectionChanged.RemoveDynamic(this, &UZeroPayHostedLobbyChoice::HandleLobbySelectionChanged);
 	ClearOptions();
 	LobbyModIDs.Reset();
 
@@ -1258,10 +1258,10 @@ void UZeroPayHostedLobbyChoice::Populate()
 		UZeroPay_ModLifecycleLibrary::SelectLobby(this, 0, TEXT("HostedSession"), Message);
 	}
 	SetVisibility(IDs.Num() > 0 ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
-	OnSelectionChanged.AddDynamic(this, &UZeroPayHostedLobbyChoice::HandleSelectionChanged);
+	OnSelectionChanged.AddDynamic(this, &UZeroPayHostedLobbyChoice::HandleLobbySelectionChanged);
 }
 
-void UZeroPayHostedLobbyChoice::HandleSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
+void UZeroPayHostedLobbyChoice::HandleLobbySelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
 {
 	const int32 Index = GetSelectedIndex();
 	if (!LobbyModIDs.IsValidIndex(Index))

@@ -246,5 +246,5 @@ public:
 
 private:
 	UFUNCTION()
-	void HandleSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
+	void HandleLobbySelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
 };
