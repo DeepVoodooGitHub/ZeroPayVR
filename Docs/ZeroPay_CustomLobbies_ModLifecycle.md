@@ -524,8 +524,10 @@ contract violation, not detected by `HostSelectedLobby`.
 * Win64, Linux server and Quest 3 Development packages were built by the user from b81d24a. The Windows listen-host log
   shows test 2 working with the local test lobby UGC6631700: `[Lobby] Hosting the selected lobby mod UGC6631700 directly`
   followed by `… is active …`, with no Office lobby step. The user accepted the Windows results for committing.
-* Observed in the second Windows instance's log, not yet investigated: `[Pak] … released (unmount FAILED) after 1.0 s`
-  for the lobby and gameplay paks when they were released.
+* Deferred, not investigated (two Windows instances on one machine; cause not established): `[Pak] … released
+  (unmount FAILED) after 1.0 s` on the client and client connection timeouts. Recorded in
+  `Docs/UE5.9_Migration_TechnicalDebt.md` ("Deferred observations"); revisit with separate devices if needed.
+* Quest 3 testing is deferred until the headset is available again.
 * **Quest 3: outstanding.** One open issue will be revisited when the headset is available again. All the tests below
   still need a Quest 3 run (Quest host and Quest client against a Windows host / Linux dedicated server).
 * UGC6631700 is a local test mod only: ignored by Git, never committed (a backup of 2026-12-29 is in

@@ -699,6 +699,21 @@ the "Lobby-to-mod travel" mount check, and the custom-lobby packaged tests (`Doc
 §9 and §11, including direct hosting). One open issue is to be revisited by the user when the headset is back.
 Windows and Linux server packages of 2026-12-29 (from `b81d24a`) were tested by the user before committing.
 
+**Deferred observations, Windows packaged tests of 2026-12-29 (not investigated).** Seen while two Windows game
+instances ran on the same machine (host + client). The cause is not established; two instances on one machine are not
+yet a trusted multiplayer test setup, but that is not assumed to be the cause either. Revisit with separate physical
+devices if needed:
+* PAK unmount failures on the client: `[Pak] /Game/ZeroPayMods/UGC…/ released (unmount FAILED) after 1.0 s` for the
+  lobby (UGC6631700) and gameplay paks (UGC6005574, UGC6055676, UGC6106253) when they were released.
+* Client connection timeouts: `UNetConnection::Tick: Connection TIMED OUT`, `NetworkFailure: ConnectionTimeout`.
+
+**Outstanding mod-specific work: UGC6005574 broken texture reference (2026-12-29).** `MI_CODz_Takeo`
+(`/Game/ZeroPayMods/UGC6005574/Blueprints/GameLogic/Character/Meshes/Takeo/`) references
+`/Game/ZeroPayMods/UGC6631700/Data/textures/camo_base_gloss`, which does not exist (load error in the editor log). The
+texture's original was the last asset of the obsolete `/Game/CODz` folder, removed in Git on 2026-12-29; a copy of it is
+kept outside the repository in `I:\GameDev\Backups\ZeroPayVR_CODz_camo_base_gloss_2026-12-29`. UGC6005574 is a local,
+untracked mod; fix the reference in the mod itself (not changed by this work) before its next cook and upload.
+
 ---
 
 ## First UE 5.9 Windows Development package (2026-12-15)
