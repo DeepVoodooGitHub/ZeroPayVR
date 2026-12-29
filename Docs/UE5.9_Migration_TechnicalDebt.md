@@ -693,6 +693,12 @@ Related framework issues that also show up in TDM, kept under their own entries 
 player's pawn stays in the world (deferred item 6 above), and a connected Quest client does not mount the mod when the
 server travels from the lobby ("Lobby-to-mod travel" section below).
 
+**Quest 3 validation outstanding (status 2026-12-29).** The Quest 3 headset is temporarily unavailable. Still to run on
+Quest 3: the TDM-1 to TDM-5 items above, the DebugMod / Der Riese / GunRange regression tests for the 1x MSAA workaround,
+the "Lobby-to-mod travel" mount check, and the custom-lobby packaged tests (`Docs/ZeroPay_CustomLobbies_ModLifecycle.md`
+§9 and §11, including direct hosting). One open issue is to be revisited by the user when the headset is back.
+Windows and Linux server packages of 2026-12-29 (from `b81d24a`) were tested by the user before committing.
+
 ---
 
 ## First UE 5.9 Windows Development package (2026-12-15)

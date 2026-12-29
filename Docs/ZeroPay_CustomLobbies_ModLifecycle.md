@@ -5,6 +5,9 @@ Status 2026-12-27: implemented and tested in the editor (PIE and simulated fixtu
 No production lobby mod exists yet. Packaged tests are listed in section 9.
 Update 2026-12-28: generic travel information and mod initialisation for every lobby (§10.5), committed locally;
 packaged testing is pending.
+Update 2026-12-29: direct hosting of a custom lobby (§11), committed locally (b81d24a). Packaged testing on Windows
+(Win64 + Linux server packages built from b81d24a) is in progress by the user; Quest 3 validation is outstanding (§11, "Testing
+status"). The test lobby mod UGC6631700 is local only and ignored by Git (`.gitignore`); it is never committed.
 
 Terms used in this document and in the code:
 
@@ -515,7 +518,19 @@ contract violation, not detected by `HostSelectedLobby`.
 | `BPO_ModioEngine` | `GetModWithMap` | third category check: `Lobby` AND `IsLobbyActivationInProgress(self)`, ORed with FullMod/Level; node note |
 
 **Status:** editor and Linux server targets build; both Blueprints compile and were checked visually. Not run in PIE
-(a real cooked lobby pak cannot be used there) and not packaged.
+(a real cooked lobby pak cannot be used there).
+
+**Testing status (2026-12-29, packaged):**
+* Win64, Linux server and Quest 3 Development packages were built by the user from b81d24a. The Windows listen-host log
+  shows test 2 working with the local test lobby UGC6631700: `[Lobby] Hosting the selected lobby mod UGC6631700 directly`
+  followed by `… is active …`, with no Office lobby step. The user accepted the Windows results for committing.
+* Observed in the second Windows instance's log, not yet investigated: `[Pak] … released (unmount FAILED) after 1.0 s`
+  for the lobby and gameplay paks when they were released.
+* **Quest 3: outstanding.** One open issue will be revisited when the headset is available again. All the tests below
+  still need a Quest 3 run (Quest host and Quest client against a Windows host / Linux dedicated server).
+* UGC6631700 is a local test mod only: ignored by Git, never committed (a backup of 2026-12-29 is in
+  `I:\GameDev\Backups\ZeroPayVR_UGC6631700_PreUntrack_2026-12-29`). A lobby mod for others to test must be uploaded
+  through the mod pipeline with the mod.io `Lobby` tag.
 
 **Packaged tests (to do, Windows listen host + Windows client; then Quest):**
 1. Subscribe to a lobby mod with the Start Game panel open: it appears in the lobby choice without a restart;
