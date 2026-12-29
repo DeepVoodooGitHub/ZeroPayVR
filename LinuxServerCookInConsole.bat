@@ -27,8 +27,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist "%ARCHIVE%\ZeroPayVR" echo Previous staging package in %ARCHIVE% will be overwritten.
-
 call "%UE_ROOT%\Engine\Build\BatchFiles\RunUAT.bat" -ScriptsForProject="%PROJECT%" BuildCookRun -project="%PROJECT%" ^
  -target=ZeroPayVRServer -server -noclient -serverplatform=Linux -serverconfig=Development ^
  -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter ^

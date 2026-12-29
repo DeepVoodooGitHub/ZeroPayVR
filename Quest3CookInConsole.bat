@@ -32,11 +32,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist "%ARCHIVE%\ZeroPayVR-arm64.apk" (
-    echo Previous package found in %ARCHIVE% - it will be overwritten. Move it aside first if you want to keep it.
-    pause
-)
-
 call "%UE_ROOT%\Engine\Build\BatchFiles\RunUAT.bat" -ScriptsForProject="%PROJECT%" BuildCookRun -project="%PROJECT%" ^
  -target=ZeroPayVR -platform=Android -cookflavor=ASTC -clientconfig=Development ^
  -nocompileeditor -build -cook -stage -package -pak -compressed -prereqs -CrashReporter ^
